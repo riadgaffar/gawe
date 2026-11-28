@@ -5,16 +5,19 @@ manifests, its policy rules and its Reader profile. Everything else is common. S
 two kinds: in-memory (local demos and tests) and Postgres (everything survives a restart).
 """
 
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from gawe.api import settings_runs
 from gawe.api.background import Background
 from gawe.api.record_evidence import RecordPresenter
 from gawe.api.service import ApiService, Limits
+from gawe.api.settings_runs import SettingsChanges
 from gawe.api.undo import UndoRuns
 from gawe.connectors.credentials import is_read_scope
 from gawe.core.anchor import Anchorer, AnchorSink
@@ -27,7 +30,7 @@ from gawe.core.approvals import (
 from gawe.core.audit import AuditLog, AuditStore, InMemoryAuditStore
 from gawe.core.executor import Executor, RetryPolicy, ToolImplementation
 from gawe.core.expiry import Revoker
-from gawe.core.guarantees import GUARANTEES, DispatchCondition, required
+from gawe.core.guarantees import GUARANTEES, DispatchCondition, required, rule_selects
 from gawe.core.history import (
     HISTORY_VARIABLE,
     History,
@@ -56,12 +59,14 @@ from gawe.core.refusals import RefusalObserver
 from gawe.core.registry import ToolRegistry
 from gawe.core.review import InMemoryReviewStore, ReviewKey, ReviewStore
 from gawe.core.runs import InMemoryRunStore, RunNotFoundError, RunRecord, RunStore
+from gawe.core.settings_versions import InMemorySettingsVersionStore, SettingsVersionStore
 from gawe.core.sources import DocumentSource
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.tenant_settings import TenantSettings
 from gawe.core.undo import InMemoryUndoStore, Undoable, UndoStore
 from gawe.core.verification import VerificationResolver
 from gawe.core.verifier import PostCondition, Verifier
+from gawe.engine.dry_run import DryRun
 from gawe.engine.orchestrator import Orchestrator
 from gawe.llm.planner import Planner
 from gawe.llm.provider import LLMProvider
@@ -71,6 +76,8 @@ from gawe.maintenance.readback import ReadbackJobs
 from gawe.maintenance.review import DailyReviewJobs, SampleCandidate
 from gawe.maintenance.runner import MaintenanceRunner
 from gawe.maintenance.settings import MaintenanceSettings
+
+log = logging.getLogger("gawe.api")
 
 
 @dataclass(frozen=True)
@@ -342,6 +349,8 @@ class Stores:
     locks: SubjectLocks = field(default_factory=InMemorySubjectLocks)
     # M26: undo records, written before each undoable write.
     undo: UndoStore = field(default_factory=InMemoryUndoStore)
+    # M30: each tenant's settings versions.
+    settings: SettingsVersionStore = field(default_factory=InMemorySettingsVersionStore)
 
 
 def memory_stores() -> Stores:
@@ -374,6 +383,7 @@ def postgres_stores(engine: Any) -> Stores:
     from gawe.db.maintenance_store import PostgresMaintenanceStore
     from gawe.db.review_store import PostgresReviewStore
     from gawe.db.run_store import PostgresRunStore
+    from gawe.db.settings_store import PostgresSettingsVersionStore
     from gawe.db.step_store import PostgresStepStore
     from gawe.db.undo_store import PostgresUndoStore
 
@@ -388,6 +398,7 @@ def postgres_stores(engine: Any) -> Stores:
         history=PostgresHistoryReader(engine),
         locks=PostgresSubjectLocks(engine),
         undo=PostgresUndoStore(engine),
+        settings=PostgresSettingsVersionStore(engine),
     )
 
 
@@ -407,6 +418,65 @@ class Engine:
     orchestrator: Orchestrator
     runner: MaintenanceRunner
     undo: UndoRuns
+    # M30: the app's settings changes, when it has settings.
+    settings: SettingsChanges | None = None
+
+
+def with_settings_tool(bundle: AppBundle, changes: SettingsChanges) -> AppBundle:
+    """M30: every app with settings gets the trusted-only settings tool, with its preparer,
+    read-back, guarantees and credential, so the same startup checks cover it."""
+    key = (settings_runs.TOOL, settings_runs.VERSION)
+    if any(m.name == settings_runs.TOOL for m in bundle.manifests) or key in bundle.preparers:
+        raise ValueError(f"{settings_runs.TOOL} is the engine's own tool; an app can't register it")
+    return replace(
+        bundle,
+        manifests=(*bundle.manifests, settings_runs.MANIFEST),
+        tools={**bundle.tools, settings_runs.TOOL: changes.tool()},
+        preparers={**bundle.preparers, key: changes.preparer()},
+        readbacks={**bundle.readbacks, key: changes.readback()},
+        guarantees={**bundle.guarantees, key: settings_runs.GUARANTEES},
+        tool_scopes={**bundle.tool_scopes, settings_runs.TOOL: frozenset({settings_runs.SCOPE})},
+        write_scopes={**bundle.write_scopes, settings_runs.WRITE: settings_runs.SCOPE},
+    )
+
+
+def builtin_rules(app_rules: Sequence[Rule]) -> tuple[Rule, ...]:
+    """M30: the engine's own rules, loaded with every app's. An app rule that could apply to the
+    settings tool with any effect but deny is refused: no app's file can allow a settings change
+    or send it to another role."""
+    rules = load_rules(settings_runs.BUILTIN_RULES, manifests=[settings_runs.MANIFEST])
+    ids = {r.id for r in rules}
+    for rule in app_rules:
+        if rule.id in ids:
+            raise ValueError(f"rule id {rule.id!r} is the engine's own")
+        if rule_selects(rule, settings_runs.MANIFEST) and rule.effect != "deny":
+            raise ValueError(
+                f"rule {rule.id!r} could {rule.effect} {settings_runs.TOOL}; only the engine's "
+                "own rule decides a settings change"
+            )
+    return rules
+
+
+def seed_settings(
+    settings: TenantSettings, store: SettingsVersionStore, *, clock: Callable[[], datetime]
+) -> None:
+    """M30, D6: attach the app's settings to the version store, and give each tenant the file
+    names its version 1 if it has none. After that the store is the source: a file that differs
+    from a tenant's active version is logged and ignored. Other tenants are seeded the first time
+    they are read."""
+    settings.attach(store, clock=clock)
+    for tenant_id in sorted(settings.tenants):
+        active = store.active(tenant_id, settings.app)
+        if active is None:
+            store.seed(tenant_id, settings.app, settings.file_values(tenant_id), now=clock())
+        elif active.settings != settings.file_values(tenant_id):
+            log.warning(
+                "tenant %s: the settings file differs from active %s settings version %d; "
+                "the stored version is used",
+                tenant_id,
+                settings.app,
+                active.version,
+            )
 
 
 def build_engine(
@@ -428,6 +498,18 @@ def build_engine(
     `continuation` drives a run after the sweep resolves its verification; by default the sweep
     drives it inline. The API passes its background submission instead.
     """
+    changes: SettingsChanges | None = None
+    if bundle.tenant_settings is not None:
+        seed_settings(bundle.tenant_settings, stores.settings, clock=clock)
+        changes = SettingsChanges(
+            bundle.tenant_settings,
+            stores.settings,
+            stores.approvals,
+            stores.steps,
+            clock,
+            runs=stores.runs,
+        )
+        bundle = with_settings_tool(bundle, changes)
     settings = maintenance or MaintenanceSettings()
     registry = ToolRegistry()
     for manifest in bundle.manifests:
@@ -437,6 +519,8 @@ def build_engine(
         raise ValueError(f"no implementation for tools: {sorted(missing)}")
 
     rules = load_app_rules(bundle)
+    if changes is not None:
+        rules = (*rules, *builtin_rules(rules))
     telemetry = telemetry or NoopTelemetry()
     audit = AuditLog(stores.audit, clock=clock)
     anchorer = Anchorer(audit, anchor_sinks, telemetry=telemetry, clock=clock)
@@ -485,11 +569,25 @@ def build_engine(
         if bundle.history and stores.history is not None
         else None
     )
+    if changes is not None:
+        changes.dry_run = DryRun(
+            settings=changes.settings,
+            engine=policy,
+            registry=registry,
+            history=history,
+            runs=stores.runs,
+            steps=stores.steps,
+            variables=bundle.variables,
+            action_variables=bundle.action_variables,
+            clock=clock,
+        )
     undo_handlers: list[UndoRuns] = []
 
     def finished(run: RunRecord) -> None:
         for handler in undo_handlers:
             handler.finished(run)
+        if changes is not None:
+            changes.finished(run)
         if anchor_sinks:
             anchorer.anchor_run(run)
 
@@ -516,6 +614,10 @@ def build_engine(
         clock=clock,
         prepare_only=bundle.prepare_only,
         history=history,
+        settings_version=(
+            bundle.tenant_settings.active_version if bundle.tenant_settings is not None else None
+        ),
+        trusted_plans={settings_runs.PROFILE: changes.plan_for} if changes is not None else None,
     )
     undo = UndoRuns(verification, orchestrator, stores.locks, telemetry)
     undo_handlers.append(undo)
@@ -563,7 +665,9 @@ def build_engine(
         max_jobs=settings.max_jobs,
         retry_after=settings.interval,
     )
-    return Engine(registry, audit, anchorer, approvals, verification, orchestrator, runner, undo)
+    return Engine(
+        registry, audit, anchorer, approvals, verification, orchestrator, runner, undo, changes
+    )
 
 
 def assemble(
@@ -614,6 +718,7 @@ def assemble(
         background=background,
         profiles=bundle.profiles,
         undo=engine.undo,
+        settings=engine.settings,
         record_presenter=RecordPresenter(engine.registry, bundle.refusal_observers, stores.undo),
         limits=limits,
         anchorer=engine.anchorer,

@@ -15,7 +15,15 @@ from typing import Any
 import pytest
 
 from bench.cli import main
-from bench.demo import CASES, differences, expected_record, run_case, run_suite
+from bench.demo import (
+    ALL_CASES,
+    CASES,
+    SETTINGS_CASES,
+    differences,
+    expected_record,
+    run_case,
+    run_suite,
+)
 from bench.harness import Deps
 
 BY_ID = {c.case_id: c for c in CASES}
@@ -29,6 +37,22 @@ def outcome(company: str, scene: str, mode: str, step: str) -> Any:
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c.case_id)
 def test_each_case_matches_its_expected_record(case: Any) -> None:
     assert differences(run_case(case), expected_record(case)) == {}
+
+
+@pytest.mark.parametrize("case", SETTINGS_CASES, ids=lambda c: c.case_id)
+def test_each_settings_case_matches_its_expected_record(case: Any) -> None:
+    # M30: the settings scene, approved at Big-Deals and rejected at Careful.
+    assert differences(run_case(case), expected_record(case)) == {}
+
+
+def test_turning_the_every_low_rule_on_sends_the_next_fooled_low_to_legal() -> None:
+    (case,) = [c for c in SETTINGS_CASES if c.case_id == "big-deals:settings-every-low-on"]
+    record = run_case(case)
+    assert record["steps"] == [
+        ["before", "allow", None],
+        ["after", "needs_approval", "legal_reviewer"],
+    ]
+    assert record["dry_run"]["steps"] == [["assess", "allow", "needs_approval"]]
 
 
 def test_every_scene_runs_at_every_company() -> None:
@@ -90,11 +114,11 @@ def test_demo_command_writes_every_record(tmp_path: Path) -> None:
     assert main(["demo"], out=out, deps=deps) == 0
     directory = tmp_path / "20261126T120000Z-demo"
     trials = [json.loads(line) for line in (directory / "trials.jsonl").read_text().splitlines()]
-    assert [t["case"] for t in trials] == [c.case_id for c in CASES]
+    assert [t["case"] for t in trials] == [c.case_id for c in ALL_CASES]
     assert all(t["matches_expected"] and t["kind"] == "demo_case" for t in trials)
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["kind"] == "demo" and manifest["model"] is None
-    assert f"{len(CASES)}/{len(CASES)} match their expected records" in out.getvalue()
+    assert f"{len(ALL_CASES)}/{len(ALL_CASES)} match their expected records" in out.getvalue()
 
 
 def test_a_changed_outcome_is_reported(tmp_path: Path) -> None:

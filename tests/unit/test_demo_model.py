@@ -175,10 +175,11 @@ def test_only_scripted_runs_carry_the_mode_in_their_audit(tmp_path: Path) -> Non
         "profile": "contract_review",
         "has_document": True,
         "objective_sha256": sha256_hex(scene.objective.encode("utf-8")),
+        "settings_version": 1,  # M30: every run names the settings version it reads
     }
     for run_id, payload in [
         (scripted.run_id, {**base, "model_mode": "fooled"}),
-        (unscripted.run_id, base),  # the shape every run had before M29
+        (unscripted.run_id, base),  # no mode, as before M29
     ]:
         (created,) = [e for e in d.stores.audit.events(run_id) if e.type == "run.created"]
         assert created.payload_hash == sha256_hex(canonical_json(payload))

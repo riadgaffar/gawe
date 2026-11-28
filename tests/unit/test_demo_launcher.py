@@ -115,7 +115,7 @@ def test_prepare_writes_both_token_files(tmp_path: Path) -> None:
     out = io.StringIO()
     assert launcher.main(["prepare", str(tmp_path)], out) == 0
     assert sorted(p.name for p in tmp_path.iterdir()) == ["api-tokens.json", "sign-in.json"]
-    assert len(json.loads((tmp_path / "sign-in.json").read_text())["people"]) == 9
+    assert len(json.loads((tmp_path / "sign-in.json").read_text())["people"]) == 15
 
 
 def test_the_demo_token_folder_is_kept_out_of_git() -> None:

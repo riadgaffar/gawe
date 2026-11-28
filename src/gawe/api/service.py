@@ -18,6 +18,7 @@ Who may do what:
   the setting names, who did not start the run; the orchestrator enforces it again on marking.
 """
 
+import contextlib
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -48,14 +49,18 @@ from gawe.api.schemas import (
     HandoffMarkView,
     HandoffView,
     HistoryItemView,
+    ProposalView,
     ReviewItemView,
     RunView,
+    SettingsVersionView,
+    SettingsView,
     StepTraceView,
     StepView,
     ToolView,
     TypedFieldView,
     VerificationView,
 )
+from gawe.api.settings_runs import SettingsChanges
 from gawe.api.undo import UndoRefused, UndoRuns
 from gawe.core.anchor import Anchorer
 from gawe.core.approvals import (
@@ -94,6 +99,7 @@ from gawe.core.review import (
     Verdict,
 )
 from gawe.core.runs import MODEL_MODES, SOURCE_ID_PATTERN, RunNotFoundError, RunRecord, RunStore
+from gawe.core.settings_versions import SettingsVersion
 from gawe.core.sources import DocumentSource, SourceError
 from gawe.core.statemachine import RUN_TERMINAL, RunStatus, StepStatus
 from gawe.core.verification import READBACK_KIND
@@ -103,6 +109,8 @@ from gawe.llm.planner import MAX_OBJECTIVE_CHARS
 from gawe.maintenance.runner import MaintenanceRunner
 
 ADMIN_ROLE = "admin"
+# M30: who may read a tenant's settings and proposals.
+SETTINGS_READERS = frozenset({"admin", "security_admin"})
 AUDIT_ACTOR = "gawe.api"
 
 
@@ -135,6 +143,7 @@ class ApiService:
         background: Background,
         profiles: frozenset[str],
         undo: UndoRuns | None = None,
+        settings: SettingsChanges | None = None,
         record_presenter: RecordPresenter | None = None,
         limits: Limits | None = None,
         anchorer: Anchorer | None = None,
@@ -165,6 +174,7 @@ class ApiService:
         self._background = background
         self._profiles = profiles
         self._undo = undo
+        self._settings = settings
         self._record_presenter = record_presenter
         self._limits = limits or Limits()
         self._anchorer = anchorer or Anchorer(audit, [])
@@ -214,7 +224,7 @@ class ApiService:
             raise BadRequestError("objective is required")
         if len(objective) > MAX_OBJECTIVE_CHARS:
             raise BadRequestError(f"objective is longer than {MAX_OBJECTIVE_CHARS} characters")
-        if profile == "undo" or profile not in self._profiles:
+        if profile in {"undo", "settings"} or profile not in self._profiles:
             raise BadRequestError("unknown profile")
         source = self._sources.get(profile)
         if source is None and source_id is not None:
@@ -249,6 +259,72 @@ class ApiService:
             raise BadRequestError(str(exc)) from exc
         self.kick(run.run_id)
         return self._run_view(run)
+
+    # -- settings (M30) -------------------------------------------------------------------------
+
+    def _settings_for(self, who: Identity, app: str | None = None) -> SettingsChanges:
+        if self._settings is None or (app is not None and app != self._settings.settings.app):
+            raise NotFoundError("unknown app")
+        if not who.roles & SETTINGS_READERS:
+            raise ForbiddenError("settings are for admins and security approvers")
+        return self._settings
+
+    @staticmethod
+    def _version_view(version: SettingsVersion) -> SettingsVersionView:
+        return SettingsVersionView(
+            **version.model_dump(include=set(SettingsVersionView.model_fields), mode="python")
+        )
+
+    def settings_view(self, who: Identity) -> SettingsView:
+        changes = self._settings_for(who)
+        active_number = changes.settings.active_version(who.tenant_id)
+        assert active_number is not None
+        versions = changes.store.history(who.tenant_id, changes.settings.app)
+        active = next(v for v in versions if v.version == active_number)
+        return SettingsView(
+            app=changes.settings.app,
+            schema=changes.settings.schema(),
+            active=self._version_view(active),
+            versions=tuple(self._version_view(v) for v in reversed(versions)),
+        )
+
+    def _proposal_view(self, version: SettingsVersion) -> ProposalView:
+        status = None
+        if version.run_id is not None:
+            with contextlib.suppress(RunNotFoundError):
+                status = self._runs.get(version.run_id).status.value
+        return ProposalView(
+            proposal=self._version_view(version),
+            dry_run=version.dry_run,
+            run_id=version.run_id,
+            run_status=status,
+        )
+
+    def settings_proposal(self, who: Identity, version: int) -> ProposalView:
+        changes = self._settings_for(who)
+        found = changes.store.get(who.tenant_id, changes.settings.app, version)
+        if found is None or found.base_version is None:
+            raise NotFoundError("proposal not found")
+        return self._proposal_view(found)
+
+    def propose(self, who: Identity, app: str, values: Mapping[str, Any]) -> ProposalView:
+        """The route's call: an admin proposes `values` for `app`."""
+        self._settings_for(who, app)
+        proposal, _ = self.propose_settings(who, values)
+        return self._proposal_view(
+            self._settings.store.get(who.tenant_id, proposal.app, proposal.version)  # type: ignore[union-attr, arg-type]
+        )
+
+    def propose_settings(
+        self, who: Identity, values: Mapping[str, Any], *, dry_run: Mapping[str, Any] | None = None
+    ) -> tuple[Any, RunView]:
+        """M30: store a proposed settings version and start the run that applies it once a
+        security approver agrees. Only an admin proposes; bad values are refused with fields."""
+        if self._settings is None:
+            raise NotFoundError("this app has no settings")
+        proposal, run = self._settings.propose(who, values, self._orch.start_run, dry_run=dry_run)
+        self.kick(run.run_id)
+        return proposal, self._run_view(self._runs.get(run.run_id))
 
     def request_undo(self, who: Identity, run_id: str, step_id: str) -> RunView:
         run = self._own_run(who, run_id)
@@ -634,7 +710,10 @@ class ApiService:
             raise ForbiddenError("only the person who started the run, or an admin, can do this")
 
     def recover_interrupted(self) -> list[str]:
-        """Drive every unfinished run again. Call once at startup; safe to call repeatedly."""
+        """Drive every unfinished run again, and settle settings proposals a crash left without
+        a run (M30). Call once at startup; safe to call repeatedly."""
+        if self._settings is not None:
+            self._settings.recover()
         return resume_interrupted(self._runs, self.kick)
 
     def kick(self, run_id: str) -> None:
@@ -717,6 +796,7 @@ class ApiService:
             profile=run.profile,
             source_id=run.source_id,
             model_mode=run.model_mode,
+            settings_version=run.settings_version,
             status=run.status.value,
             error=run.error,
             acting_user_id=run.acting_user_id,

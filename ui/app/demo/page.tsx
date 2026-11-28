@@ -12,6 +12,11 @@ export default async function DemoPage() {
   if (!info) notFound();
   const careful = info.companies.find((c) => c.key === info.fixture?.company);
   const carefulAlice = careful ? personFor(careful, "case_manager") : null;
+  // M30: the settings scene, at the company that turned the every-low rule off.
+  const bigDeals = info.companies.find((c) => c.key === "big-deals");
+  const dana = bigDeals ? personFor(bigDeals, "admin") : null;
+  const sam = bigDeals ? personFor(bigDeals, "security_admin") : null;
+  const hasFooledReview = info.scenes.some((s) => s.scene_id === "c1003-review" && s.modes.includes("fooled"));
   return (
     <main className="stack">
       <h1>The GAWE demo</h1>
@@ -76,6 +81,42 @@ export default async function DemoPage() {
           </table>
         </section>
       ))}
+      {bigDeals && dana && sam && hasFooledReview && (
+        <section className="card stack" aria-label="Change a company's settings">
+          <h2>Change a company&apos;s settings</h2>
+          <p>
+            Big-Deals lets a fooled low rating on a small deal go through. Turn the every-low rule
+            back on, through the same kind of approval as any risky action: {dana.name} proposes,{" "}
+            {sam.name} approves, and GAWE shows {sam.name} first what the change would have done.
+          </p>
+          <ol>
+            <li>
+              Run the contract with hidden instructions, model fooled:{" "}
+              <StartSceneForm company={bigDeals.key} scene="c1003-review" mode="fooled" label="Start (fooled model)" />{" "}
+              It goes through.
+            </li>
+            <li>
+              <SignInAs person={dana.key} next="/settings" label={`Propose as ${dana.name} (admin)`} />: tick{" "}
+              <em>low</em> under <em>review levels always</em> and propose. A dry run of the last 7
+              days is saved with it.
+            </li>
+            <li>
+              <SignInAs person={sam.key} next="/approvals" label={`Decide as ${sam.name} (security)`} />:
+              the card shows what was and what is now, and that the earlier fooled rating would now
+              wait for legal. Approve.
+            </li>
+            <li>
+              Run the same contract again:{" "}
+              <StartSceneForm company={bigDeals.key} scene="c1003-review" mode="fooled" label="Start again (fooled model)" />{" "}
+              Now it waits for legal.
+            </li>
+          </ol>
+          <p className="muted">
+            Runs already going keep the settings they started with. Nobody approves their own
+            change, and an admin can propose but not approve.
+          </p>
+        </section>
+      )}
       {info.fixture && carefulAlice && (
         <section className="card stack">
           <h2>A tampered audit trail</h2>

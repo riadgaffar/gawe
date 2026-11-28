@@ -103,6 +103,8 @@ class RunView(View):
     source_id: str | None = None
     # M29: set only for a run under the scripted demo model: "honest" or "fooled".
     model_mode: str | None = None
+    # M30: the settings version every decision in the run reads (none for a run before M30).
+    settings_version: int | None = None
     status: str
     error: str | None
     acting_user_id: str
@@ -339,3 +341,38 @@ class StepTraceView(View):
     handoff: HandoffMarkView | None = None
     readback: tuple[TraceReadbackView, ...] = ()
     gaps: tuple[str, ...] = ()
+
+
+class SettingsVersionView(View):
+    """One version of a tenant's app settings (M30)."""
+
+    app: str
+    version: int
+    state: str
+    settings: dict[str, Any]
+    settings_sha256: str
+    base_version: int | None = None
+    proposed_by: str | None = None
+    decided_by: str | None = None
+    run_id: str | None = None
+    created_at: datetime
+    decided_at: datetime | None = None
+
+
+class SettingsView(View):
+    """An app's settings for the caller's tenant: the schema a proposal must fit, the active
+    version, and every version, newest first."""
+
+    app: str
+    schema_: dict[str, Any] = Field(alias="schema")
+    active: SettingsVersionView
+    versions: tuple[SettingsVersionView, ...]
+
+
+class ProposalView(View):
+    """A proposed version with its saved dry run and the run that applies it."""
+
+    proposal: SettingsVersionView
+    dry_run: dict[str, Any] | None = None
+    run_id: str | None = None
+    run_status: str | None = None

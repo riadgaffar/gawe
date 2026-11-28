@@ -36,8 +36,9 @@ Three imaginary companies run the same contract review agent with different sett
 a scene as one company's case manager, then approve or reject what waits as its reviewer. The
 model is scripted, and every page that shows its work says so: each run is honest or fooled on
 purpose, so the demo shows what policy does when a model is fooled, not how often a real one is.
-Each start is a fresh demo; `make demo DEMO_STORE=postgres` keeps the runs in Postgres (needs
-Docker). The walkthrough, and the same flows with a real model, are in
+A company can also change its own settings in the demo: an admin proposes, GAWE re-checks the
+last week's decisions under the new values, and a security approver decides. Each start is a fresh
+demo; `make demo DEMO_STORE=postgres` keeps the runs in Postgres (needs Docker). The walkthrough, and the same flows with a real model, are in
 [docs/demo-script.md](docs/demo-script.md).
 
 ## Try it from the command line
@@ -72,6 +73,10 @@ python -m bench record-changes  # 18 record-change evidence cases, no model call
   person completes it, with nothing able to dispatch it.
 - **Access is bounded:** a grant to anyone other than whoever filed the ticket, or from a ticket
   that came in by email or a public form, waits for a security approver; automatic grants expire.
+- **A company's settings change only with two people:** an admin proposes, GAWE re-checks the last
+  week's decisions under the new values, and a security approver who isn't the proposer decides.
+  No model plan, app rule or other route can change them, and each run keeps the settings it
+  started with.
 - **The audit log is tamper-evident:** each event hashes its predecessor. Anchoring the chain's
   head outside the database is opt-in (`GAWE_ANCHOR_SINKS`): a local file sink needs storage the
   database owner can't modify, and an RFC 3161 timestamp proves the head existed at a time, not

@@ -33,6 +33,9 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/demo` | anyone, demo mode only | the packaged demo's companies, people and scenes; `404` unless the API runs the scripted demo model. See [The scripted demo model](#the-scripted-demo-model-m29) |
 | `GET /v1/me` | any user | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token) |
 | `GET /v1/tools` | any user | registered tools with input schemas |
+| `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
+| `POST /v1/settings/proposals` | `admin` | propose new settings: starts a settings run a `security_admin` decides |
+| `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |
 | `POST /v1/runs` | any user | start a run: `{objective, profile, document?, source_id?, model_mode?}`. Returns `201` with the new run; planning and execution continue in the background. See [Runs started from a record](#runs-started-from-a-record) |
 | `GET /v1/runs?limit=` | any user | the tenant's runs, newest first |
 | `GET /v1/runs/{id}` | any user in tenant | run, steps, policy outcome and evaluated checks per step, each write step's verification record, and the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)) |
@@ -89,9 +92,65 @@ Each tenant's values are checked against the app's schema and merged over its de
 tenant not in the file gets the defaults, and with no file every tenant does. An unknown key, a
 wrong type or an empty list where one is required stops startup. Contract review's settings are
 `review_levels_always` (default `["low"]`, the ratings that always need legal),
-`large_deal_threshold` (100,000), `internal_domains` and `blocked_domains`. The settings are
-frozen once loaded: no route, tool or maintenance command can change them, and a change needs a
-restart.
+`large_deal_threshold` (100,000), `internal_domains` and `blocked_domains`.
+
+Since M30 the file's values (or the defaults) are each tenant's **version 1**. After that the
+stored versions are the source: a file that later differs from a tenant's active version is
+logged at startup and ignored. A change is a new version, made as below.
+
+## Changing settings (M30)
+
+A settings change is a governed run, not an edit:
+
+1. An `admin` proposes new values for an app (`POST /v1/settings/proposals`). They are checked
+   against the app's schema; values that fail are a `422` and nothing is stored.
+2. GAWE stores the proposal as the next version, naming the active version it replaces, saves a
+   dry run with it (below), and starts a run with the `settings` profile. The server writes that
+   run's plan: one step, `gawe.settings.apply`, a trusted-only tool no model plan can name. The
+   public run route refuses the `settings` profile.
+3. The step goes through policy. The engine's own rule, `gawe-settings-change-needs-security`,
+   sends it to a `security_admin`. No app's rules can allow it or send it to another role:
+   startup refuses an app rule that could select the tool with any effect but deny. As with
+   every approval, the person who proposed can't decide. The approval binds the action hash,
+   which covers the app, the version, the version it replaces, the values' hash and the tenant.
+   Its preparation, `settings_change`, holds the old values (`was`), the new ones (`now`) and
+   the dry run.
+4. Approved, the step activates the version only if the version it replaces is still active
+   (a conditional write); otherwise it fails as `record_changed`. A read-back checks the stored
+   version.
+5. When the run ends, the proposal is settled: `active` if applied (the old version becomes
+   `retired`), `superseded` if another change was applied first, `rejected` if it was rejected,
+   expired, cancelled or denied.
+
+**Each run keeps its version.** A run records its tenant's active settings version when it
+starts (`settings_version` on the run view and in its `run.created` event), and every decision in
+it, after a pause, a restart or in the next-day review, reads that version. A change applies to
+runs started afterwards. A run from before M30 has no version and reads the active one.
+
+**The dry run.** When a proposal is made, GAWE re-checks the tenant's decided steps from the last
+7 days (newest first, at most 500), twice: under each run's own version and under the proposed
+values, with each run's findings and history as of its start. It reports how many were checked,
+skipped (a retired tool version, or inputs no longer readable) and changed; changes counted by
+outcome (`needs_approval->allow`); up to 50 changed steps with their run, step, tool and both
+outcomes, rules and approver roles; and the runs in progress, which keep their version. It
+never returns an argument value. It can't show a different plan: a model might have planned
+differently under other settings, and steps that never reached policy aren't counted.
+
+**Recovery.** A proposal a crash left without its run is linked to its run if the run exists,
+and otherwise rejected, at startup; only proposals more than five minutes old are touched.
+
+| Route | Who | Returns |
+|---|---|---|
+| `GET /v1/settings` | `admin`, `security_admin` | `{app, schema, active, versions}`: the schema a proposal must fit, the active version, every version newest first |
+| `POST /v1/settings/proposals` | `admin` | `{app, settings}` (every setting) → `201` `{proposal, dry_run, run_id, run_status}` |
+| `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | the same view; `404` for another tenant's, for version 1 (the seed), or a version that doesn't exist |
+
+A version is `{app, version, state, settings, settings_sha256, base_version, proposed_by,
+decided_by, run_id, created_at, decided_at}`. Another app's name is a `404`.
+
+A proposal that fails the schema is a `422` with code `settings_invalid` and `details`, one per
+failing field: `{"field": "large_deal_threshold", "problem": "minimum"}`. The problem is the
+schema keyword (`minimum`, `type`, `additionalProperties`...), never the submitted value.
 
 ## Runs started from a record
 
@@ -427,7 +486,9 @@ tenant, like the run itself.
 
 A step's `policy_checks` name the rule, the argument path, the operator and whether the value was
 unreadable; never the value or the operand. Review items carry ids, the day, a reason and, for a
-sample, the sample key's id; never argument values.
+sample, the sample key's id; never argument values. A settings dry run (M30) carries runs, steps, tools, outcomes, rules
+and roles; never argument values. Settings values themselves are shown to admins and security
+approvers, on the settings routes and in a settings approval.
 
 ## Startup recovery
 

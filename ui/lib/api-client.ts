@@ -8,21 +8,28 @@ import type {
   HandoffInput,
   HandoffView,
   MeView,
+  ProposalView,
   ReviewItemView,
+  SettingsView,
   RunView,
   StartRunInput,
   Verdict,
   UndoView,
 } from "./api-types";
 
+export type ErrorDetail = { field?: string; problem?: string; loc?: string[]; msg?: string };
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  // Where and why a request was refused (a settings proposal's failing fields); never values.
+  readonly details: ErrorDetail[];
+  constructor(status: number, code: string, message: string, details: ErrorDetail[] = []) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -77,18 +84,27 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
     reviewItems: () => call<ReviewItemView[]>("GET", "/v1/review-items"),
     reviewVerdict: (itemId: string, verdict: Verdict) =>
       call<ReviewItemView>("POST", `/v1/review-items/${enc(itemId)}/verdict`, { verdict }),
+    settings: () => call<SettingsView>("GET", "/v1/settings"),
+    proposeSettings: (app: string, settings: Record<string, unknown>) =>
+      call<ProposalView>("POST", "/v1/settings/proposals", { app, settings }),
+    proposal: (version: number) =>
+      call<ProposalView>("GET", `/v1/settings/proposals/${enc(String(version))}`),
   };
 }
 
 async function toError(response: Response): Promise<ApiError> {
   let code = "error";
   let message = `The API answered ${response.status}.`;
+  let details: ErrorDetail[] = [];
   try {
-    const data = (await response.json()) as { error?: { code?: string; message?: string } };
+    const data = (await response.json()) as {
+      error?: { code?: string; message?: string; details?: ErrorDetail[] };
+    };
     if (data.error?.code) code = data.error.code;
     if (data.error?.message) message = data.error.message;
+    if (Array.isArray(data.error?.details)) details = data.error.details;
   } catch {
     // not JSON: keep the generic message
   }
-  return new ApiError(response.status, code, message);
+  return new ApiError(response.status, code, message, details);
 }

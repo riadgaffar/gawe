@@ -67,6 +67,9 @@ export type RunView = {
 export type ApprovalView = {
   record_evidence?: RecordEvidenceView | null;
   model_mode?: "honest" | "fooled" | null;
+  // What preparation added for the approver; a settings change (M30) puts was/now and the dry
+  // run under `settings_change`.
+  preparation?: Record<string, unknown>;
   approval_id: string;
   run_id: string;
   step_id: string;
@@ -276,4 +279,72 @@ export type RecordTargetView = {
 export type RecordEvidenceView = {
   action_hash: string; code: "record_changed" | "event_changed" | null;
   coverage: "complete" | "partial" | "unavailable"; records: RecordTargetView[];
+};
+
+// M30: a tenant's app settings, their versions, and a proposal with its dry run.
+export type SettingsVersionView = {
+  app: string;
+  version: number;
+  state: "proposed" | "active" | "rejected" | "superseded" | "retired";
+  settings: Record<string, unknown>;
+  settings_sha256: string;
+  base_version: number | null;
+  proposed_by: string | null;
+  decided_by: string | null;
+  run_id: string | null;
+  created_at: string;
+  decided_at: string | null;
+};
+
+export type SettingsView = {
+  app: string;
+  schema: SettingsSchema;
+  active: SettingsVersionView;
+  versions: SettingsVersionView[];
+};
+
+export type SettingsSchema = {
+  type?: string;
+  properties?: Record<string, SchemaNode>;
+  required?: string[];
+  additionalProperties?: boolean;
+};
+
+export type SchemaNode = {
+  type?: string | string[];
+  enum?: unknown[];
+  items?: SchemaNode;
+  minimum?: number;
+  uniqueItems?: boolean;
+  minLength?: number;
+};
+
+export type DryRunOutcome = { outcome: string; rule_ids: string[]; approver_role: string | null };
+
+export type DryRunView = {
+  window_days: number;
+  cap: number;
+  considered: number;
+  skipped: number;
+  changed: number;
+  changes: Record<string, number>;
+  steps: { run_id: string; step_id: string; tool: string; before: DryRunOutcome; after: DryRunOutcome }[];
+  in_progress: { run_id: string; status: string; settings_version: number | null }[];
+  note: string;
+};
+
+export type ProposalView = {
+  proposal: SettingsVersionView;
+  dry_run: DryRunView | null;
+  run_id: string | null;
+  run_status: string | null;
+};
+
+export type SettingsChange = {
+  app: string;
+  version: number;
+  base_version: number;
+  was: Record<string, unknown>;
+  now: Record<string, unknown>;
+  dry_run: DryRunView | null;
 };

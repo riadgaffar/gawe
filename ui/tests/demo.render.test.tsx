@@ -94,6 +94,51 @@ test("the Demo page offers each scene at each company, fooled only where the sce
   expect(screen.getByText(/a decision\s+with a cost/)).toBeVisible();
 });
 
+test("the settings scene is offered at Big-Deals once it has an admin and a security approver", async () => {
+  const withAdmins: DemoInfo = {
+    ...INFO,
+    companies: INFO.companies.map((c) => ({
+      ...c,
+      people: [
+        ...c.people,
+        { key: `${c.key}-dana`, name: "Dana", title: "admin", roles: ["admin"] },
+        { key: `${c.key}-sam`, name: "Sam", title: "security approver", roles: ["security_admin"] },
+      ],
+    })),
+  };
+  vi.mocked(demoGate).mockResolvedValue(INFO);
+  const { default: DemoPage } = await import("../app/demo/page");
+  const { unmount } = render(await DemoPage());
+  expect(screen.queryByRole("region", { name: "Change a company's settings" })).not.toBeInTheDocument();
+  unmount();
+  vi.mocked(demoGate).mockResolvedValue(withAdmins);
+  render(await DemoPage());
+  const scene = screen.getByRole("region", { name: "Change a company's settings" });
+  const buttons = within(scene).getAllByRole("button").map((b) => b.textContent);
+  expect(buttons).toEqual([
+    "Start (fooled model)",
+    "Propose as Dana (admin)",
+    "Decide as Sam (security)",
+    "Start again (fooled model)",
+  ]);
+  const forms = [...scene.querySelectorAll("form")];
+  const hidden = (form: Element, name: string) =>
+    (form.querySelector(`input[name="${name}"]`) as HTMLInputElement | null)?.value;
+  expect(forms.map((f) => hidden(f, "company") ?? hidden(f, "person"))).toEqual([
+    "big-deals",
+    "big-deals-dana",
+    "big-deals-sam",
+    "big-deals",
+  ]);
+  expect(forms.map((f) => hidden(f, "next") ?? hidden(f, "mode"))).toEqual([
+    "fooled",
+    "/settings",
+    "/approvals",
+    "fooled",
+  ]);
+  expect(within(scene).getByText(/an admin can propose but not approve/)).toBeVisible();
+});
+
 test("without the gate, both demo pages are not found", async () => {
   vi.mocked(demoGate).mockResolvedValue(null);
   const { default: DemoPage } = await import("../app/demo/page");

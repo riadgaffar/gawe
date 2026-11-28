@@ -69,6 +69,9 @@ class RunRecord(FrozenModel):
     # M29: how the scripted demo model behaves for this run, when the API runs it. Set once at
     # creation; a run under a real model has none.
     model_mode: ModelMode | None = None
+    # M30: the tenant's settings version this run reads for every decision. Set once at
+    # creation; a run from before M30 has none and reads the active version.
+    settings_version: int | None = Field(default=None, ge=1)
     findings_schema_id: str | None = None
     findings: dict[str, Any] | None = None
     plan: Plan | None = None

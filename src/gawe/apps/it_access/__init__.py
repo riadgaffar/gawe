@@ -118,7 +118,7 @@ def grant_history_for(
     def variables(
         entries: Sequence[HistoryEntry], args: Mapping[str, Any], run: RunRecord
     ) -> dict[str, list[str]]:
-        return grant_history(settings.for_tenant(run.tenant_id))(entries, args, run)
+        return grant_history(settings.for_run(run))(entries, args, run)
 
     return variables
 
@@ -181,7 +181,9 @@ def bundle(
     settings: TenantSettings | None = None,
 ) -> AppBundle:
     """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`."""
-    settings = settings or tenant_settings.from_env(SETTINGS_SCHEMA, DEFAULT_SETTINGS)
+    settings = settings or tenant_settings.from_env(
+        SETTINGS_SCHEMA, DEFAULT_SETTINGS, app=PROFILE_NAME
+    )
     directory = demo_dir or Path(os.environ.get("GAWE_DEMO_DIR", ".demo-data"))
     ledger = Ledger(directory / "ledger.jsonl")
     iam = iam or MockIAM.from_seed(HERE / "samples" / "iam_seed.json", ledger)
@@ -300,7 +302,7 @@ def variables_for(
 
     def variables(run: RunRecord | None) -> Mapping[str, Any]:
         return {
-            "tenant": settings.for_tenant(run.tenant_id if run is not None else None),
+            "tenant": settings.for_run(run),
             "request": {
                 **request_variables(run.findings if run is not None else None),
                 **ticket_variables(run, tickets),

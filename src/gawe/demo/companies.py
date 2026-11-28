@@ -2,7 +2,8 @@
 
 All three run the same contract review app; only their settings differ (`settings.json`, which
 `make demo` passes as `GAWE_TENANT_SETTINGS`). Each has a case manager who starts runs, a legal
-reviewer and a finance approver. Names, addresses and tenant ids are invented.
+reviewer and a finance approver, and (M30) an admin who proposes settings changes and a security
+approver who decides them. Names, addresses and tenant ids are invented.
 """
 
 import json
@@ -48,6 +49,8 @@ def _people(company: str, n: int) -> tuple[Person, ...]:
         Person(
             f"{company}-fiona", "Fiona", "finance approver", f"{base}0f1", ("finance_approver",)
         ),
+        Person(f"{company}-dana", "Dana", "admin", f"{base}0d1", ("admin",)),
+        Person(f"{company}-sam", "Sam", "security approver", f"{base}0e1", ("security_admin",)),
     )
 
 
@@ -83,6 +86,7 @@ def settings() -> TenantSettings:
         contract_review.SETTINGS_SCHEMA,
         contract_review.DEFAULT_SETTINGS,
         read_settings_file(SETTINGS_FILE),
+        app=contract_review.PROFILE_NAME,
     )
 
 

@@ -1,0 +1,8 @@
+# Rules the engine loads with every app's own (M30). No app's rules file can loosen them:
+# startup refuses an app rule that could apply to these tools with any effect but deny.
+rules:
+  - id: gawe-settings-change-needs-security
+    effect: needs_approval
+    approver_role: security_admin
+    reason: A change to the company's settings needs a security approver
+    when: {tool: gawe.settings.apply}

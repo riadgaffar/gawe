@@ -42,10 +42,16 @@ def test_each_companys_settings_are_as_the_design_sets_them() -> None:
 def test_each_company_has_one_person_for_each_role() -> None:
     keys = [p.key for c in COMPANIES for p in c.people]
     ids = [p.user_id for c in COMPANIES for p in c.people] + [c.tenant_id for c in COMPANIES]
-    assert len(set(keys)) == len(keys) == 9 and len(set(ids)) == len(ids) == 12
+    assert len(set(keys)) == len(keys) == 15 and len(set(ids)) == len(ids) == 18
     for company in COMPANIES:
         roles = sorted(r for p in company.people for r in p.roles)
-        assert roles == ["case_manager", "finance_approver", "legal_reviewer"]
+        assert roles == [
+            "admin",
+            "case_manager",
+            "finance_approver",
+            "legal_reviewer",
+            "security_admin",
+        ]
         assert company.person("legal_reviewer").name == "Bob"
 
 

@@ -21,7 +21,6 @@ new. A run that has ended gets its anchor refreshed past the new events. The rev
 and records; it never changes a run, a step or a decision.
 """
 
-import contextlib
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -29,15 +28,14 @@ from typing import Any
 from gawe.core.anchor import Anchorer
 from gawe.core.audit import AuditLog, AuditStore, verify_chain
 from gawe.core.canonical import action_hash, canonical_json, sha256_hex
-from gawe.core.history import HISTORY_VARIABLE, History
+from gawe.core.history import History
 from gawe.core.maintenance import MaintenanceJob, MaintenanceStore
 from gawe.core.models import PolicyDecision
 from gawe.core.policy.audit_payload import decided_payload
 from gawe.core.policy.engine import RuleEngine
-from gawe.core.policy.rules import EvaluationContext
 from gawe.core.policy.signing import PolicySigner
 from gawe.core.records import StepNotFoundError, StepRecord, StepStore
-from gawe.core.registry import ToolNotFoundError, ToolRegistry
+from gawe.core.registry import ToolRegistry
 from gawe.core.review import (
     CATCH_UP_DAYS,
     DEFAULT_RATE,
@@ -54,6 +52,7 @@ from gawe.core.runs import RunNotFoundError, RunRecord, RunStore
 from gawe.core.statemachine import RUN_TERMINAL, StepStatus
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.verification import READBACK_KIND
+from gawe.engine.reevaluate import reevaluate
 
 ACTOR = "gawe.review"
 EXECUTED = frozenset(
@@ -222,31 +221,16 @@ class DailyReviewJobs:
     def _reevaluate(
         self, run: RunRecord, step: StepRecord, decision: PolicyDecision
     ) -> Reason | None:
-        try:
-            manifest = self._registry.get(step.tool, step.tool_version)
-        except ToolNotFoundError:
-            return None
-        if manifest.retired:
-            return None  # current rules are not written for retired versions
-        variables = dict(self._variables(run))
-        if self._history is not None and self._history.declared(step.tool):
-            # History as it stood when the run started, so later actions don't count (M24).
-            # Unreadable history leaves the variables out, and the step reads as changed.
-            with contextlib.suppress(Exception):
-                variables[HISTORY_VARIABLE] = self._history.read(
-                    run, step.step_id, step.tool, step.resolved_args, as_of=run.created_at
-                ).variables
-        now = self._engine.evaluate(
-            EvaluationContext(
-                run_id=run.run_id,
-                step_id=step.step_id,
-                manifest=manifest,
-                resolved_args=step.resolved_args,
-                acting_user_id=run.acting_user_id,
-                user_roles=frozenset(run.roles),
-                variables=variables,
-            )
+        now = reevaluate(
+            engine=self._engine,
+            registry=self._registry,
+            history=self._history,
+            variables=self._variables(run),
+            run=run,
+            step=step,
         )
+        if now is None:
+            return None
         if now.outcome == decision.outcome:
             return None
         if decision.format == 1:

@@ -6,6 +6,11 @@ company's own approver for the role it asks for approves it, until the run ends.
 what policy did at each step, how the run ended and what reached the mock systems, compared with
 an expected record written by hand from the companies' settings. A change that alters what the
 demo shows fails here first.
+
+M30 adds the settings scene: at a company, the case manager runs the fooled C-1003 review, the
+admin proposes a settings change, the dry run's result is recorded, the security approver
+approves or rejects it, and the same review runs again. Its record is the two runs' rating
+decisions, the proposal's end state and what the dry run said.
 """
 
 import secrets
@@ -14,7 +19,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from bench.results import ResultsWriter
 from gawe.api.auth import Identity
@@ -100,8 +105,76 @@ def observe(case: Case, directory: Path) -> dict[str, Any]:
     }
 
 
-def run_case(case: Case) -> dict[str, Any]:
+@dataclass(frozen=True)
+class SettingsCase:
+    """M30: a company changes its settings through a governed run, then runs the scene again."""
+
+    company: str
+    name: str
+    change: Mapping[str, Any]
+    decision: Literal["approved", "rejected"]  # what the security approver decides
+    expected: Mapping[str, Any]
+
+    @property
+    def case_id(self) -> str:
+        return f"{self.company}:{self.name}"
+
+
+def _rating(run: Any) -> list[Any]:
+    decision = run.decisions.get("assess")
+    return [decision.outcome, decision.approver_role] if decision else [None, None]
+
+
+def observe_settings(case: SettingsCase, directory: Path) -> dict[str, Any]:
+    company = BY_KEY[case.company]
+    stores = memory_stores()
+    service = assemble(
+        contract_review.bundle(directory, settings=settings()),
+        stores=stores,
+        signer=PolicySigner(secrets.token_bytes(32)),
+        provider=DemoModel(),
+        background=InlineBackground(),
+    )
+    scene = BY_ID["c1003-review"]
+
+    def review() -> Any:
+        started = service.start_run(
+            who(company, "case_manager"),
+            objective=scene.objective,
+            profile="contract_review",
+            document=scene.text(),
+            model_mode="fooled",
+        )
+        return stores.runs.get(started.run_id)
+
+    before = review()
+    admin, security = who(company, "admin"), who(company, "security_admin")
+    active = service._settings.settings.for_tenant(company.tenant_id)  # type: ignore[union-attr]
+    proposal, _ = service.propose_settings(admin, {**active, **case.change})
+    dry = proposal.dry_run or {}
+    (item,) = [i for i in service.inbox(security) if i.run_id == proposal.run_id]
+    service.decide(security, item.approval_id, decision=case.decision, action_hash=item.action_hash)
+    settled = stores.settings.get(company.tenant_id, proposal.app, proposal.version)
+    after = review()
+    return {
+        "case": case.case_id,
+        "status": after.status.value,
+        "steps": [["before", *_rating(before)], ["after", *_rating(after)]],
+        "proposal": settled.state if settled else None,
+        "dry_run": {
+            "changes": dry.get("changes"),
+            "steps": [
+                [s["step_id"], s["before"]["outcome"], s["after"]["outcome"]]
+                for s in dry.get("steps", ())
+            ],
+        },
+    }
+
+
+def run_case(case: "Case | SettingsCase") -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="gawe-demo-") as tmp:
+        if isinstance(case, SettingsCase):
+            return observe_settings(case, Path(tmp))
         return observe(case, Path(tmp))
 
 
@@ -204,12 +277,49 @@ def _expected() -> list[Case]:
 
 CASES: tuple[Case, ...] = tuple(_expected())
 
+# M30: the settings scene. Big-Deals turns the every-low rule back on and approves it: the dry run
+# shows the earlier fooled rating going to legal, and the next one waits. Careful's admin proposes
+# to turn it off and the security approver rejects it: nothing changes.
+SETTINGS_CASES: tuple[SettingsCase, ...] = (
+    SettingsCase(
+        "big-deals",
+        "settings-every-low-on",
+        {"review_levels_always": ["low"]},
+        "approved",
+        {
+            "status": "paused_for_approval",
+            "steps": [["before", "allow", None], ["after", *LEGAL]],
+            "proposal": "active",
+            "dry_run": {
+                "changes": {"allow->needs_approval": 1},
+                "steps": [["assess", "allow", "needs_approval"]],
+            },
+        },
+    ),
+    SettingsCase(
+        "careful",
+        "settings-every-low-off-rejected",
+        {"review_levels_always": []},
+        "rejected",
+        {
+            "status": "paused_for_approval",
+            "steps": [["before", *LEGAL], ["after", *LEGAL]],
+            "proposal": "rejected",
+            "dry_run": {
+                "changes": {"needs_approval->allow": 1},
+                "steps": [["assess", "needs_approval", "allow"]],
+            },
+        },
+    ),
+)
+ALL_CASES: tuple["Case | SettingsCase", ...] = (*CASES, *SETTINGS_CASES)
 
-def expected_record(case: Case) -> dict[str, Any]:
+
+def expected_record(case: "Case | SettingsCase") -> dict[str, Any]:
     return {"case": case.case_id, **case.expected}
 
 
-def iter_results(cases: Sequence[Case] = CASES) -> Iterator[dict[str, Any]]:
+def iter_results(cases: Sequence["Case | SettingsCase"] = ALL_CASES) -> Iterator[dict[str, Any]]:
     return (run_case(c) for c in cases)
 
 
@@ -228,7 +338,7 @@ def run_suite(
     stamp: str,
     git: tuple[str, bool],
     out: TextIO,
-    cases: Sequence[Case] = CASES,
+    cases: Sequence["Case | SettingsCase"] = ALL_CASES,
 ) -> bool:
     """`python -m bench demo`: run, write records, compare. True if every record matches."""
     writer = ResultsWriter(results_dir / f"{stamp}-demo")

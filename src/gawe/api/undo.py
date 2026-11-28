@@ -210,6 +210,11 @@ class UndoRuns:
                 "profile": "undo",
                 "has_document": False,
                 "objective_sha256": sha256_hex(run.objective.encode("utf-8")),
+                **(
+                    {"settings_version": run.settings_version}
+                    if run.settings_version is not None
+                    else {}
+                ),
             },
             once=True,
         )

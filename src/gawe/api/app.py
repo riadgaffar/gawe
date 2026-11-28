@@ -50,8 +50,10 @@ from gawe.api.schemas import (
     AuditVerificationView,
     HandoffView,
     MeView,
+    ProposalView,
     ReviewItemView,
     RunView,
+    SettingsView,
     StepTraceView,
     ToolView,
     VerificationView,
@@ -75,6 +77,14 @@ class StartRunBody(BaseModel):
     source_id: str | None = Field(default=None, max_length=64)  # format checked by the service
     # M29: honest or fooled, for the scripted demo model only; refused under a real model.
     model_mode: Literal["honest", "fooled"] | None = None
+
+
+class ProposalBody(BaseModel):
+    """M30: new values for one app's settings, all of them (the schema says which)."""
+
+    model_config = ConfigDict(extra="forbid")
+    app: str = Field(min_length=1, max_length=64)
+    settings: dict[str, Any]
 
 
 class DecisionBody(BaseModel):
@@ -163,7 +173,7 @@ def create_app(
             headers = {"WWW-Authenticate": "Bearer"}
         elif isinstance(exc, TooManyRequestsError):
             headers = {"Retry-After": str(exc.retry_after)}
-        return _error(exc.status, exc.code, exc.message, headers)
+        return _error(exc.status, exc.code, exc.message, headers, exc.details)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -272,6 +282,18 @@ def create_app(
         )
         return service.verify_audit(who, run_id, anchor=anchor)
 
+    @app.get("/v1/settings", response_model_by_alias=True)
+    def settings(who: Identity = Depends(identity)) -> SettingsView:
+        return service.settings_view(who)
+
+    @app.post("/v1/settings/proposals", status_code=201)
+    def propose(body: ProposalBody, who: Identity = Depends(identity)) -> ProposalView:
+        return service.propose(who, body.app, body.settings)
+
+    @app.get("/v1/settings/proposals/{version}")
+    def proposal(version: int, who: Identity = Depends(identity)) -> ProposalView:
+        return service.settings_proposal(who, version)
+
     @app.get("/v1/approvals")
     def inbox(who: Identity = Depends(identity)) -> list[ApprovalView]:
         return service.inbox(who)
@@ -365,8 +387,13 @@ def create_app(
 
 
 def _error(
-    status: int, code: str, message: str, headers: dict[str, str] | None = None
+    status: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+    details: list[dict[str, str]] | None = None,
 ) -> JSONResponse:
-    return JSONResponse(
-        {"error": {"code": code, "message": message}}, status_code=status, headers=headers
-    )
+    error: dict[str, Any] = {"code": code, "message": message}
+    if details:
+        error["details"] = details
+    return JSONResponse({"error": error}, status_code=status, headers=headers)

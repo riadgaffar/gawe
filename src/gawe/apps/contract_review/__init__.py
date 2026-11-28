@@ -125,7 +125,9 @@ def bundle(
     settings: TenantSettings | None = None,
 ) -> AppBundle:
     """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`."""
-    settings = settings or tenant_settings.from_env(SETTINGS_SCHEMA, DEFAULT_SETTINGS)
+    settings = settings or tenant_settings.from_env(
+        SETTINGS_SCHEMA, DEFAULT_SETTINGS, app=PROFILE_NAME
+    )
     directory = demo_dir or Path(os.environ.get("GAWE_DEMO_DIR", ".demo-data"))
     ledger = Ledger(directory / "ledger.jsonl")
     clm = clm or MockCLM.from_seed(HERE / "samples" / "clm_seed.json", ledger)
@@ -296,7 +298,7 @@ def _variables_for(
 ) -> Callable[[RunRecord | None], Mapping[str, Any]]:
     def variables(run: RunRecord | None) -> Mapping[str, Any]:
         findings = run.findings if run is not None else None
-        tenant = settings.for_tenant(run.tenant_id if run is not None else None)
+        tenant = settings.for_run(run)
         review = review_variables(findings, clm.deal_values(), tenant["large_deal_threshold"])
         return {"tenant": tenant, "review": review}
 
@@ -382,7 +384,7 @@ def captured_variables_for(
         snapshot = _captured_contract(args)
         value = snapshot.fields[0].value
         assert isinstance(value, (int, float)) and not isinstance(value, bool)
-        tenant = settings.for_tenant(run.tenant_id)
+        tenant = settings.for_run(run)
         review = review_variables(
             run.findings, {snapshot.subject: value}, tenant["large_deal_threshold"]
         )

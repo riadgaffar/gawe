@@ -1,12 +1,13 @@
 "use server";
 // Every mutation goes through here. The UI relays what the user chose; the API decides.
 import { revalidatePath } from "next/cache";
+import { fieldsFor, problemText, readForm } from "@/lib/settings-view";
 import { undoReason } from "@/lib/undo-view";
 import { redirect } from "next/navigation";
 import { ApiError } from "@/lib/api-client";
 import { clearToken, clientFor, requireSession, setToken } from "@/lib/session";
 
-export type ActionState = { error?: string; ok?: string } | null;
+export type ActionState = { error?: string; ok?: string; problems?: string[]; link?: string } | null;
 
 const MAX_UPLOAD_BYTES = 1_000_000;
 
@@ -186,3 +187,35 @@ export async function requestUndo(_prev: ActionState, form: FormData): Promise<A
   revalidatePath(`/runs/${encodeURIComponent(runId)}`);
   redirect(`/runs/${encodeURIComponent(undoRunId)}`);
 }
+
+// M30: an admin proposes new settings. The form's fields come from the app's schema, read here
+// again; the API checks the values, stores the proposal and starts the run a security approver
+// decides. Nothing changes until then.
+export async function proposeSettings(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const { client, me } = await requireSession();
+  if (!me.roles.includes("admin")) return { error: "Only an admin can propose a settings change." };
+  try {
+    const current = await client.settings();
+    const read = readForm(
+      fieldsFor(current.schema),
+      (name) => text(form, name),
+      (name) => form.getAll(name).filter((v): v is string => typeof v === "string"),
+    );
+    if (read.errors.length) return { error: "Some settings need fixing.", problems: read.errors };
+    const proposed = await client.proposeSettings(current.app, read.values);
+    revalidatePath("/settings");
+    return {
+      ok: `Proposed version ${proposed.proposal.version}. It takes effect once a security approver approves it.`,
+      link: proposed.run_id ? `/runs/${encodeURIComponent(proposed.run_id)}` : undefined,
+    };
+  } catch (error) {
+    if (error instanceof ApiError && error.code === "settings_invalid") {
+      return {
+        error: error.details.length ? "Some settings need fixing." : error.message,
+        problems: error.details.map(problemText),
+      };
+    }
+    return fail(error);
+  }
+}
+

@@ -43,6 +43,10 @@ ROUTES = {
     ("GET", "/v1/review-items"),
     ("POST", "/v1/review-items/{item_id}/verdict"),  # records one verdict
     ("GET", "/v1/runs/{run_id}/events"),
+    # M30: the first routes that lead to a control changing, and only through a governed run.
+    ("GET", "/v1/settings"),  # reads the active version, the schema and the history
+    ("POST", "/v1/settings/proposals"),  # an admin's proposal: starts a settings run, nothing more
+    ("GET", "/v1/settings/proposals/{version}"),  # reads a proposal and its dry run
 }
 
 
@@ -100,6 +104,39 @@ def test_no_tool_writes_a_gawe_control(tools: object) -> None:
     for m in tools.MANIFESTS:  # type: ignore[attr-defined]
         for written in m.writes or ():
             assert not written.startswith(("config.", "run.", "gawe.")), (m.name, written)
+
+
+def test_the_one_tool_that_writes_a_control_is_the_trusted_settings_tool(tmp_path: Path) -> None:
+    # M30: an assembled app also has the engine's settings tool. It writes GAWE's own
+    # configuration, so it is trusted-only (no model plan can name it), in no app's manifests,
+    # and the planner never sees it.
+    from tests.helpers import signer
+
+    from gawe.api.background import InlineBackground
+    from gawe.api.wiring import assemble, memory_stores
+    from gawe.llm.fake import FakeProvider
+    from gawe.llm.planner import _catalog
+
+    for app in (contract_review, it_access, event_replay):
+        service = assemble(
+            app.bundle(tmp_path / app.__name__.rsplit(".", 1)[-1]),
+            stores=memory_stores(),
+            signer=signer(),
+            provider=FakeProvider([]),
+            background=InlineBackground(),
+        )
+        registry = service._orch._registry
+        control_writers = {
+            m.name
+            for m in registry.list()
+            for written in m.writes or ()
+            if written.startswith(("config.", "run.", "gawe."))
+        }
+        assert control_writers == {"gawe.settings.apply"}
+        (manifest,) = [m for m in registry.list() if m.name == "gawe.settings.apply"]
+        assert manifest.trusted_only
+        assert all(m.name != manifest.name for m in app.MANIFESTS)
+        assert "gawe.settings.apply" not in _catalog(registry)
 
 
 # The IAM system's name for each system whose records another app's policy reads. Kept by hand:

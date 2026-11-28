@@ -5,15 +5,18 @@ import { useActionState } from "react";
 import { decide, type ActionState } from "@/app/actions";
 import { ModelModeLabel } from "@/components/ModelModeLabel";
 import { Notice } from "@/components/Notice";
+import { SettingsChangeCard } from "@/components/SettingsChangeCard";
 import { SubmitButton } from "@/components/SubmitButton";
 import type { ApprovalView } from "@/lib/api-types";
 import { approvalCardModel } from "@/lib/approval-view";
 import { relativeTime } from "@/lib/format";
+import { settingsChange } from "@/lib/settings-view";
 
 export function ApprovalCard({ approval }: { approval: ApprovalView }) {
   const [state, action] = useActionState<ActionState, FormData>(decide, null);
   const done = Boolean(state?.ok);
   const card = approvalCardModel(approval);
+  const change = settingsChange(approval);
   return (
     <form action={action} className="card stack">
       <div className="row">
@@ -26,6 +29,7 @@ export function ApprovalCard({ approval }: { approval: ApprovalView }) {
       {approval.tool === "crm.restore_assessment" && <p className="notice wait">
         Restore the previous rating shown below. Later actions and their effects stay as they are.
       </p>}
+      {change && <SettingsChangeCard change={change} />}
       <p className="muted">
         Requested by {approval.requested_by} {relativeTime(approval.requested_at)} · expires{" "}
         {relativeTime(approval.expires_at)} ·{" "}

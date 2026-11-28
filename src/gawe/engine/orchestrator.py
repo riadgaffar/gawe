@@ -38,7 +38,7 @@ from gawe.core.canonical import canonical_json, sha256_hex
 from gawe.core.executor import ConcurrentExecutionError, ExecutionRefusedError, Executor
 from gawe.core.history import HISTORY_VARIABLE, History, HistoryRead
 from gawe.core.maintenance import run_target
-from gawe.core.models import REF_KEY, PolicyDecision, is_ref
+from gawe.core.models import REF_KEY, Plan, PolicyDecision, is_ref
 from gawe.core.policy.audit_payload import decided_payload
 from gawe.core.policy.engine import PolicyEngine
 from gawe.core.policy.rules import EvaluationContext
@@ -121,7 +121,13 @@ class Orchestrator:
         clock: Callable[[], datetime] = _utc_now,
         prepare_only: Mapping[tuple[str, str], str] | None = None,
         history: History | None = None,
+        settings_version: Callable[[str], int | None] | None = None,
+        trusted_plans: Mapping[str, Callable[[RunRecord], Plan]] | None = None,
     ) -> None:
+        # M30: profiles whose one plan the server writes (a settings change), never a model.
+        self._trusted_plans = dict(trusted_plans or {})
+        # M30: the tenant's active settings version, recorded on each new run.
+        self._settings_version = settings_version
         self._history = history
         self._prepare_only = dict(prepare_only or {})
         self._runs = runs
@@ -174,6 +180,9 @@ class Orchestrator:
             document=document,
             source_id=source_id,
             model_mode=model_mode,
+            settings_version=(
+                self._settings_version(tenant_id) if self._settings_version is not None else None
+            ),
             created_at=self._clock(),
         )
         self._runs.add(run)
@@ -189,6 +198,12 @@ class Orchestrator:
                 **({"source_id": source_id} if source_id is not None else {}),
                 # M29: only scripted demo runs carry it, so every other payload keeps its shape.
                 **({"model_mode": model_mode} if model_mode is not None else {}),
+                # M30: the settings version every decision in the run reads.
+                **(
+                    {"settings_version": run.settings_version}
+                    if run.settings_version is not None
+                    else {}
+                ),
             },
         )
         return run
@@ -290,6 +305,21 @@ class Orchestrator:
                 run.run_id, expected=RunStatus.CREATED, to=RunStatus.PLANNING
             )
             self._audit.record(run.run_id, "run.planning", ACTOR, {})
+        if run.plan is None and run.profile in self._trusted_plans:
+            plan = self._trusted_plans[run.profile](run)
+            run = self._runs.update(run.run_id, plan=plan, plan_version=1)
+            self._audit.record(
+                run.run_id,
+                "plan.created",
+                ACTOR,
+                {
+                    "version": 1,
+                    "steps": len(plan.steps),
+                    "plan_sha256": sha256_hex(canonical_json(plan.model_dump())),
+                    "trusted": True,
+                },
+                once=True,
+            )
         if run.plan is None:
             if run.profile == "undo":
                 return run  # durable undo-request recovery supplies the trusted plan
@@ -381,15 +411,18 @@ class Orchestrator:
 
     def _materialize(self, run: RunRecord) -> None:
         assert run.plan is not None
+        trusted = run.profile == "undo" or run.profile in self._trusted_plans
         for planned in run.plan.steps:
             version = planned.tool_version
             if run.profile == "undo":
                 version = version or legacy_restore_version(planned.tool)
-            elif version is not None:
-                raise ValueError("tool version pins require a trusted undo plan")
+            elif version is not None and not trusted:
+                raise ValueError("tool version pins require a trusted undo or settings plan")
             manifest = self._registry.get(planned.tool, version)
-            if run.profile == "undo" and not manifest.trusted_only:
-                raise ValueError("an undo plan must use a trusted-only tool")
+            if trusted and not manifest.trusted_only:
+                raise ValueError("a trusted plan must use a trusted-only tool")
+            if manifest.trusted_only and not trusted:
+                raise ValueError("only a trusted plan may name a trusted-only tool")
             record = StepRecord(
                 run_id=run.run_id,
                 step_id=planned.id,

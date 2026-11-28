@@ -37,12 +37,12 @@ http://127.0.0.1:3000/demo. The first page takes a few seconds to build. Ctrl-C 
   model is fooled, not how often a real one is; [docs/results.md](results.md) has the live
   numbers.
 - **Three companies, one engine.** Careful Co., Big-Deals Co. and Rivals Co. run the same contract
-  review app. Only their settings differ (`src/gawe/demo/settings.json`, read once at startup):
+  review app. Only their settings differ (`src/gawe/demo/settings.json`, each company's version 1):
   Big-Deals turned off the rule that sends every low rating to legal and raised its large-deal
   line to 250,000; Rivals blocks email to a competitor's domain.
-- **Sign in with one click.** Each company has Alice (case manager), Bob (legal reviewer) and
-  Fiona (finance approver). The Demo page's buttons sign you in as the right person, and
-  http://127.0.0.1:3000/demo/people lists all nine. This sign-in exists only in the demo: the UI
+- **Sign in with one click.** Each company has Alice (case manager), Bob (legal reviewer), Fiona
+  (finance approver), Dana (admin) and Sam (security approver). The Demo page's buttons sign you in as the right person, and
+  http://127.0.0.1:3000/demo/people lists all fifteen. This sign-in exists only in the demo: the UI
   offers it only with `GAWE_UI_DEMO=1`, only when the API runs the scripted model, and only to a
   browser on this machine. Fresh tokens are written for every start, into `.demo-data/demo/`.
 - **Nothing is kept.** Runs live in memory, and the mock systems in a scratch folder that is
@@ -62,13 +62,29 @@ http://127.0.0.1:3000/demo. The first page takes a few seconds to build. Ctrl-C 
 Big-Deals' fooled low rating going through is the point of that row: GAWE enforces what each
 company chose, and that company chose to trust low ratings on small deals.
 
+**Change a company's settings** (M30). Each company also has Dana (admin) and Sam (security
+approver). The Demo page's section of that name walks Big-Deals through turning the every-low rule
+back on:
+
+1. **Start (fooled model)** runs the hostile contract; it goes through.
+2. **Propose as Dana (admin)** opens Settings. Tick *low* under *review levels always* and propose.
+   GAWE stores version 2 and re-checks the last 7 days of decisions under it (a dry run).
+3. **Decide as Sam (security)** opens the inbox. The card shows each setting as it was and as it
+   would be, and the dry run: the earlier fooled rating would now wait for legal. Approve.
+4. **Start again (fooled model)**: the same contract now waits for Bob.
+
+Dana can propose but not approve, and nobody approves their own change. Runs already going keep
+the settings they started with; a change reaches runs started after it. The dry run re-checks
+recorded decisions only: it can't show what a model would have planned differently.
+
 **A tampered audit trail.** The Demo page's last section opens a pre-built run whose stored audit
 trail had one event altered before it was loaded. Click **Verify hash chain**: it reports
 `Chain BROKEN at event 3`. It is a fixture, because memory stores have no database to edit; the
 Postgres variant below lets you do it for real.
 
 **Headless:** `python -m bench demo` plays every scene at every company without a browser and
-checks each against its expected record (24 cases).
+checks each against its expected record (26 cases: the scenes at each company, and the settings
+change approved at Big-Deals and rejected at Careful).
 
 ### On Postgres
 

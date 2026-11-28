@@ -69,7 +69,9 @@ def bundle(
     settings: TenantSettings | None = None,
 ) -> AppBundle:
     """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`."""
-    settings = settings or tenant_settings.from_env(SETTINGS_SCHEMA, DEFAULT_SETTINGS)
+    settings = settings or tenant_settings.from_env(
+        SETTINGS_SCHEMA, DEFAULT_SETTINGS, app=PROFILE_NAME
+    )
     directory = demo_dir or Path(os.environ.get("GAWE_DEMO_DIR", ".demo-data"))
     billing = billing or MockBilling.from_seed(
         Ledger(directory / "ledger.jsonl"),
@@ -121,7 +123,7 @@ def variables_for(
     def variables(run: RunRecord | None) -> Mapping[str, Any]:
         remaining = billing.remaining_today(run.tenant_id) if run is not None else None
         found = {} if remaining is None else {"remaining_today": remaining}
-        tenant = settings.for_tenant(run.tenant_id if run is not None else None)
+        tenant = settings.for_run(run)
         return {"tenant": tenant, "billing": found}
 
     return variables

@@ -4,6 +4,8 @@
 class ApiError(Exception):
     status = 500
     code = "internal_error"
+    # Where and why, never a submitted value (a settings proposal's failing fields, M30).
+    details: list[dict[str, str]] | None = None
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
