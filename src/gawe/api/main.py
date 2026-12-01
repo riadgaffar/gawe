@@ -6,6 +6,9 @@ Required: GAWE_APP (module:function returning an AppBundle), GAWE_POLICY_SIGNING
 GAWE_API_TOKENS_FILE, and ANTHROPIC_API_KEY + GAWE_LLM_MODEL for the LLM.
 Optional: GAWE_LLM_PROVIDER=anthropic|demo (default anthropic; `demo` is the scripted demo model,
 no key needed, M29), GAWE_TENANT_SETTINGS (per-tenant app settings, M29),
+GAWE_CLM=mock|salesforce (contract review's contract system, default mock; salesforce needs
+GAWE_SF_INSTANCE_URL, GAWE_SF_CLIENT_ID and GAWE_SF_CLIENT_SECRET, a Developer Edition or
+sandbox org only; see docs/salesforce.md, M31),
 GAWE_STORE=memory|postgres (default postgres, see gawe.db.session for the database
 variables), GAWE_CORS_ORIGINS (comma-separated), GAWE_WORKERS (default 4),
 GAWE_APP_DB_PASSWORD (connect as the limited gawe_app role; see `make app-role`),

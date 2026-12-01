@@ -37,12 +37,14 @@ from gawe.apps.contract_review.tools import (
 from gawe.apps.readback import email_adapter, operation_adapter
 from gawe.apps.refusal_observers import contracts as refusal_observers
 from gawe.connectors.base import Ledger
+from gawe.connectors.contracts import ContractSystem
 from gawe.connectors.mock_clm import MockCLM
 from gawe.connectors.mock_directory import MockDirectory
 from gawe.connectors.mock_email import MockEmail
 from gawe.connectors.mock_esign import MockESign
 from gawe.core import tenant_settings
 from gawe.core.canonical import canonical_json, sha256_hex
+from gawe.core.guarantees import EVERY_WRITE
 from gawe.core.history import HistoryEntry, HistorySubject
 from gawe.core.policy.provenance import PolicySource, PolicyVariable
 from gawe.core.preparation import Preparer
@@ -121,22 +123,34 @@ def bundle(
     demo_dir: Path | None = None,
     *,
     email: MockEmail | None = None,
-    clm: MockCLM | None = None,
+    clm: ContractSystem | None = None,
     settings: TenantSettings | None = None,
 ) -> AppBundle:
-    """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`."""
+    """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`.
+
+    The contract system is the mock unless `GAWE_CLM=salesforce` (M31) or `clm` says otherwise.
+    A real one declares only the guarantees it has proved; every contract write it lacks them for
+    is prepare-only, and so is the signature, whose guard needs the contract in the same
+    database as the envelope (M31 D3)."""
     settings = settings or tenant_settings.from_env(
         SETTINGS_SCHEMA, DEFAULT_SETTINGS, app=PROFILE_NAME
     )
     directory = demo_dir or Path(os.environ.get("GAWE_DEMO_DIR", ".demo-data"))
     ledger = Ledger(directory / "ledger.jsonl")
-    clm = clm or MockCLM.from_seed(HERE / "samples" / "clm_seed.json", ledger)
+    clm = clm or contract_system(ledger)
     mail_directory = MockDirectory.from_seed(
         directory, Path(__file__).parents[2] / "connectors/seeds/directory.json"
     )
     mail = email or MockEmail(ledger)
     mail.configure(mail_directory)
-    esign = MockESign(ledger, clm)
+    # The e-sign mock guards on the mock contract table. With a real contract system it gets a
+    # mock of its own and is prepare-only (`_real_system_rules`), so it never sends.
+    esign = MockESign(
+        ledger,
+        clm
+        if isinstance(clm, MockCLM)
+        else MockCLM.from_seed(HERE / "samples" / "clm_seed.json", ledger),
+    )
     assert mail.server is not None
     return AppBundle(
         manifests=MANIFESTS,
@@ -147,7 +161,7 @@ def bundle(
         tool_scopes=TOOL_SCOPES,
         write_scopes=WRITE_SCOPES,
         guarantees={**clm.GUARANTEES, **esign.GUARANTEES, **mail.GUARANTEES},
-        undoable=UNDOABLE,
+        **_real_system_rules(clm),
         review_sample=review_sample,
         policy_rules=HERE / "policies.yaml",
         profiles=frozenset({PROFILE_NAME}),
@@ -180,6 +194,52 @@ def bundle(
 SIGNATURE = ("esign.send_for_signature", "3.0.0")
 
 
+def contract_system(ledger: Ledger) -> ContractSystem:
+    """`GAWE_CLM`: `mock` (the default) or `salesforce` (M31; needs `GAWE_SF_*`)."""
+    kind = os.environ.get("GAWE_CLM", "mock").strip().lower()
+    if kind == "mock":
+        return MockCLM.from_seed(HERE / "samples" / "clm_seed.json", ledger)
+    if kind == "salesforce":
+        from gawe.connectors.salesforce import SalesforceClient, SalesforceCLM, SalesforceConfig
+
+        clm = SalesforceCLM.from_proof(SalesforceClient(SalesforceConfig.from_env()))
+        clm.check_org()  # the org must say it is a Developer Edition or a sandbox (M31 D6)
+        return clm
+    raise ValueError("GAWE_CLM must be 'mock' or 'salesforce'")
+
+
+# Current contract-system writes, and what each relies on its target for (M22).
+CONTRACT_WRITES = {
+    (m.name, m.version)
+    for m in MANIFESTS
+    if not m.retired
+    and m.side_effect_class != "read"
+    and m.record_binding == "clm.contract"
+    and m.name.startswith("crm.")
+}
+NEEDED = EVERY_WRITE | {"conditional_write"}
+
+
+def _real_system_rules(clm: ContractSystem) -> dict[str, Any]:
+    """The mock keeps every rule. A real system's unproved writes are prepare-only for a legal
+    reviewer, undo stays only where `reversible` was proved, and the signature is prepare-only."""
+    if isinstance(clm, MockCLM):
+        return {"undoable": UNDOABLE}
+    unproved = {
+        identity: "legal_reviewer"
+        for identity in sorted(CONTRACT_WRITES)
+        if not clm.GUARANTEES.get(identity, frozenset()) >= NEEDED
+    }
+    return {
+        "undoable": {
+            k: v
+            for k, v in UNDOABLE.items()
+            if k not in unproved and "reversible" in clm.GUARANTEES.get(k, frozenset())
+        },
+        "prepare_only": {**unproved, SIGNATURE: "legal_reviewer"},
+    }
+
+
 def signatures_by_hand(demo_dir: Path | None = None) -> AppBundle:
     """The demo app with sending for signature prepare-only (M20): GAWE prepares the envelope and
     a `legal_reviewer` sends it by hand, then marks it. Set
@@ -205,7 +265,7 @@ def review_sample(run: RunRecord, step: StepRecord) -> bool:
 
 
 def readbacks(
-    clm: MockCLM, esign: MockESign, mail: MockEmail
+    clm: ContractSystem, esign: MockESign, mail: MockEmail
 ) -> dict[tuple[str, str], ReadbackAdapter]:
     """Version-specific read-back. 1.0.0 reads the older stores, for earlier dispatches only."""
     assert mail.server is not None
@@ -279,7 +339,7 @@ def readbacks(
     return adapters
 
 
-def preparers(clm: MockCLM, directory: MockDirectory) -> dict[tuple[str, str], Preparer]:
+def preparers(clm: ContractSystem, directory: MockDirectory) -> dict[tuple[str, str], Preparer]:
     contract = ContractRecordPreparer(clm)
     return {
         ASSESSMENT_3: AssessmentPreparer(clm),
@@ -294,7 +354,7 @@ def preparers(clm: MockCLM, directory: MockDirectory) -> dict[tuple[str, str], P
 
 
 def _variables_for(
-    clm: MockCLM, settings: TenantSettings
+    clm: ContractSystem, settings: TenantSettings
 ) -> Callable[[RunRecord | None], Mapping[str, Any]]:
     def variables(run: RunRecord | None) -> Mapping[str, Any]:
         findings = run.findings if run is not None else None

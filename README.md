@@ -53,6 +53,13 @@ python -m bench scripted     # every attack, model fooled on purpose; writes a r
 python -m bench record-changes  # 18 record-change evidence cases, no model calls
 ```
 
+## Connect a real system
+
+Contract review can use a Salesforce Developer Edition org or sandbox instead of the mock
+(`GAWE_CLM=salesforce`). GAWE refuses a production org, and rating writes run automatically only
+where probes against your org proved the guarantees they rely on; signatures are only prepared.
+Setup: [docs/salesforce.md](docs/salesforce.md).
+
 ## What it enforces
 
 - **Plans are untrusted.** Structure, tools, dependencies and argument types are validated before
@@ -161,6 +168,8 @@ src/gawe/engine/         orchestrator (the run loop) and startup recovery of int
 src/gawe/maintenance/    scheduled verification sweep, heartbeats, `python -m gawe.maintenance`
 src/gawe/apps/           Contract Review, IT access and event replay (tools, policies, samples)
 src/gawe/connectors/     mock systems with idempotent, ledger-backed effects
+src/gawe/connectors/salesforce/  the Salesforce contract system (docs/salesforce.md)
+connectors/salesforce/   the org's fields, trigger and Apex endpoints, deployed with `sf`
 src/gawe/anchoring/      audit-head anchor sinks: local file, RFC 3161 signed timestamps
 bench/                   M12 benchmark harness (CUAD accuracy, injection suite, report)
 ui/                      Next.js client (approval inbox, run timeline, audit verify)

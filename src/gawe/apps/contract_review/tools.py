@@ -24,8 +24,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from gawe.apps.record_binding import bound, with_snapshots
+from gawe.connectors.contracts import ContractSystem
 from gawe.connectors.credentials import Credential, ScopedClient, ScopedSystem
-from gawe.connectors.mock_clm import MockCLM
 from gawe.connectors.mock_email import MockEmail
 from gawe.connectors.mock_esign import MockESign
 from gawe.core.executor import ToolCall, ToolImplementation
@@ -335,7 +335,9 @@ WRITE_SCOPES: dict[str, str] = {
 }
 
 
-def tool_clients(clm: MockCLM, email: MockEmail, esign: MockESign) -> dict[str, ScopedClient]:
+def tool_clients(
+    clm: ContractSystem, email: MockEmail, esign: MockESign
+) -> dict[str, ScopedClient]:
     """Each tool's client: its system, bound to the tool's own credential."""
     system: dict[str, ScopedSystem] = {
         "clm.get_contract": clm,
@@ -351,7 +353,7 @@ def tool_clients(clm: MockCLM, email: MockEmail, esign: MockESign) -> dict[str, 
 
 
 def implementations(
-    clm: MockCLM, email: MockEmail, esign: MockESign
+    clm: ContractSystem, email: MockEmail, esign: MockESign
 ) -> dict[str, ToolImplementation]:
     clients = tool_clients(clm, email, esign)
 

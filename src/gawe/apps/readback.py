@@ -4,14 +4,14 @@ from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
+from gawe.connectors.contracts import OperationLog
 from gawe.connectors.mock_mail_server import MockMailServer
-from gawe.connectors.mock_operations import MockOperations
 from gawe.core.canonical import canonical_json, sha256_hex
 from gawe.core.readback import ReadbackAdapter, ReadbackResult, compare, digest_text
 
 
 def operation_adapter(
-    system: MockOperations,
+    system: OperationLog,
     fields: tuple[str, ...],
     output_fields: tuple[str, ...],
     *,

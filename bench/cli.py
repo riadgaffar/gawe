@@ -73,6 +73,7 @@ from typing import TextIO
 from bench.approvals import Scan, ScanHit, write_approvals
 from bench.budget import Price, UnknownModelError, parse_usd, price_for
 from bench.compare import write_compare
+from bench.connector_probes import run_suite as run_probes
 from bench.cuad.fetch import FetchError, fetch
 from bench.cuad.labels import CuadFormatError, load_corpus
 from bench.cuad.run import PROFILE_ORDER
@@ -141,6 +142,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("integrity", help="run the execution-integrity scenarios (free, no model)")
     commands.add_parser("replay", help="run the event replay app's scripted cases (free, no model)")
     commands.add_parser("demo", help="play the packaged demo's scenes headless (free, no model)")
+    probes = commands.add_parser(
+        "connector-probes", help="probe a real system's guarantees (M31; writes to C-1004 only)"
+    )
+    probes.add_argument("system", choices=["salesforce"])
+    probes.add_argument("--record", action="store_true", help="write the result to proved.json")
 
     commands.add_parser(
         "record-changes", help="test saved record-change explanations (free, no model)"
@@ -299,6 +305,16 @@ def main(
         deps = deps or Deps()
         ok = run_demo_suite(
             deps.results_dir, stamp=deps.now().strftime("%Y%m%dT%H%M%SZ"), git=deps.git(), out=out
+        )
+        return EXIT_OK if ok else EXIT_STOPPED
+    if args.command == "connector-probes":
+        deps = deps or Deps()
+        ok = run_probes(
+            deps.results_dir,
+            stamp=deps.now().strftime("%Y%m%dT%H%M%SZ"),
+            git=deps.git(),
+            out=out,
+            record=args.record,
         )
         return EXIT_OK if ok else EXIT_STOPPED
     if args.command == "replay":

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Gawe_Revision__c</fullName>
+    <label>GAWE revision</label>
+    <description>Moved by the GaweContractRevision trigger on every update, by anyone. GAWE binds approvals to it.</description>
+    <precision>18</precision>
+    <scale>0</scale>
+    <type>Number</type>
+</CustomField>

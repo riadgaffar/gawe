@@ -14,13 +14,13 @@ from jsonschema import Draft202012Validator
 from gawe.apps.contract_review.tools import NO_RATING, PRIOR_SCHEMA
 from gawe.apps.record_binding import CONTRACT_FIELDS, capture, utc_now
 from gawe.connectors.base import ConnectorError
-from gawe.connectors.mock_clm import MockCLM
+from gawe.connectors.contracts import ContractSystem
 from gawe.core.preparation import PreparationError, PreparedAction
 from gawe.core.runs import RunRecord
 
 
 class ContractRecordPreparer:
-    def __init__(self, clm: MockCLM) -> None:
+    def __init__(self, clm: ContractSystem) -> None:
         self.clm = clm
 
     def __call__(
@@ -44,7 +44,7 @@ class AssessmentPreparer:
     revision, so `prior` is exactly what the write replaces. A proposal can't supply either: the
     proposal schema has neither field, and preparation overwrites them."""
 
-    def __init__(self, clm: MockCLM) -> None:
+    def __init__(self, clm: ContractSystem) -> None:
         self.clm = clm
 
     def __call__(
@@ -86,7 +86,7 @@ class ContractSnapshotPreparer:
     """M27: deal value, prior rating and revision come from one trusted record read."""
 
     def __init__(
-        self, clm: MockCLM, *, assessment: bool, clock: Callable[[], datetime] = utc_now
+        self, clm: ContractSystem, *, assessment: bool, clock: Callable[[], datetime] = utc_now
     ) -> None:
         self.clm, self.assessment, self.clock = clm, assessment, clock
 

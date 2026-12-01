@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Deal_Value__c</fullName>
+    <label>Deal value</label>
+    <description>What policy reads for the large-deal rules. Never taken from a document.</description>
+    <precision>16</precision>
+    <scale>2</scale>
+    <type>Number</type>
+</CustomField>

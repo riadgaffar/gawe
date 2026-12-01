@@ -19,3 +19,7 @@ bench-results/
 
 # UI build info
 ui/*.tsbuildinfo
+
+# Salesforce CLI state for connectors/salesforce (deploy tracking; logins live in ~/.sf)
+connectors/salesforce/.sf/
+connectors/salesforce/.sfdx/

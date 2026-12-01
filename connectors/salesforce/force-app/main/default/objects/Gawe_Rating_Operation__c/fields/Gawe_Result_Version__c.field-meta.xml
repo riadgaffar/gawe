@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CustomField xmlns="http://soap.sforce.com/2006/04/metadata">
+    <fullName>Gawe_Result_Version__c</fullName>
+    <label>GAWE result version</label>
+    <description>The contract revision the operation left.</description>
+    <length>32</length>
+    <type>Text</type>
+</CustomField>

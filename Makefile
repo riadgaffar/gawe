@@ -1,4 +1,4 @@
-.PHONY: install lint type test check env up down migrate test-schema test-integration env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
+.PHONY: install lint type test check env up down migrate test-schema test-integration test-live env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
 
 install:
 	pip install -e ".[dev]"
@@ -112,6 +112,11 @@ ui-check:
 
 app-role:  ## create the limited DB role the API runs as (after `make up migrate`)
 	@set -a; . ./.env; set +a; bash scripts/create_app_role.sh
+
+# M31: the Salesforce connector against a real Developer Edition org (docs/salesforce.md).
+# Writes ratings to C-1004 only, and puts its rating back. Never part of `make check`.
+test-live:
+	@set -a; . ./.env; set +a; GAWE_LIVE=1 pytest tests/live -v -p no:cacheprovider --no-cov
 
 check-docs:  ## every threat-model row must name an existing test
 	python scripts/check_threat_model.py

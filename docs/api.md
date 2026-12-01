@@ -152,6 +152,44 @@ A proposal that fails the schema is a `422` with code `settings_invalid` and `de
 failing field: `{"field": "large_deal_threshold", "problem": "minimum"}`. The problem is the
 schema keyword (`minimum`, `type`, `additionalProperties`...), never the submitted value.
 
+## Contract records in Salesforce (M31)
+
+`GAWE_CLM` chooses contract review's contract system: `mock` (the default) or `salesforce`.
+With `salesforce`:
+- GAWE reads contracts, deal values and each contract's revision from a Salesforce org;
+- it writes and restores ratings through GAWE's Apex endpoint in that org;
+- it reads each write back from the org's own log, by GAWE's key.
+
+The routes and views are unchanged.
+
+**Settings:** `GAWE_SF_INSTANCE_URL`, `GAWE_SF_CLIENT_ID`, `GAWE_SF_CLIENT_SECRET` (an External
+Client App with the client credentials flow, running as an API-only integration user), and
+optionally `GAWE_SF_API_VERSION` (default `v62.0`). [salesforce.md](salesforce.md) sets them up.
+
+**Never production.** Startup refuses unless both hold:
+- the instance is an https `*.develop.my.salesforce.com` or `*.sandbox.my.salesforce.com` host;
+- the org itself, asked through GAWE's read-only `gawe/v1/org` endpoint, reports a Developer
+  Edition or a sandbox.
+
+**Guarantees are proved, not assumed.** The connector declares only the guarantees (see [What
+targets guarantee](#what-targets-guarantee)) that the last recorded probe run passed in the org
+(`python -m bench connector-probes salesforce --record`, kept in
+`src/gawe/connectors/salesforce/proved.json`). A contract write without the guarantees it relies
+on is prepare-only, handed to a legal reviewer, and undo is offered only where `reversible`
+passed. With every probe passed, ratings run as on the mock.
+
+**Signatures are prepare-only** in this mode. The e-sign mock can't check a Salesforce
+contract's revision in its own transaction, so GAWE prepares the envelope and a person sends it.
+
+**Errors from Salesforce** surface as a step's error code, never with Salesforce's message, the
+token or the secret:
+- `record_changed`: the contract moved since the approval was bound; refused, nothing written;
+- `contract_not_found`;
+- `salesforce_<code>`: refused for another reason before anything was written.
+
+When Salesforce can't be reached, or answers a write with an error after possibly accepting it,
+the step is read back by its key, as for any write.
+
 ## Runs started from a record
 
 A profile can read its document from a record in another system instead of an upload. IT Access

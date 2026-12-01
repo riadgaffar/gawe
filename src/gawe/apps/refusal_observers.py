@@ -5,8 +5,8 @@ from typing import Any
 
 from gawe.apps.record_binding import ACCOUNT_FIELDS, CONTRACT_FIELDS, EVENT_FIELDS
 from gawe.connectors.base import ConnectorError
+from gawe.connectors.contracts import ContractSystem
 from gawe.connectors.mock_billing import MockBilling
-from gawe.connectors.mock_clm import MockCLM
 from gawe.connectors.mock_iam import MockIAM
 from gawe.core.models import ToolManifest
 from gawe.core.refusals import RefusalObserver
@@ -25,7 +25,7 @@ def _read(
 
 
 def contracts(
-    clm: MockCLM, manifests: Sequence[ToolManifest]
+    clm: ContractSystem, manifests: Sequence[ToolManifest]
 ) -> dict[tuple[str, str], RefusalObserver]:
     clm.contracts.observation_spec = CONTRACT_FIELDS
     observer = RefusalObserver(

@@ -1,0 +1,16 @@
+{
+  "comparison": {
+    "plain_rest_conditional_write": "not_tested"
+  },
+  "contract": "C-1004",
+  "git_commit": "9716aa97f4ba821bb1375d6101b6c92846d96a49",
+  "guarantees": {
+    "authoritative_readback": "pass",
+    "conditional_write": "pass",
+    "idempotent_by_key": "pass",
+    "reversible": "pass"
+  },
+  "org_check": "Developer Edition",
+  "run": "20261201T035956Z-connector-probes",
+  "system": "salesforce"
+}
