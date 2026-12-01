@@ -27,11 +27,12 @@ test("case managers can request an armed, unused action; snapshots and lasting e
   assert.equal(model.writtenRating, "high");
   assert.equal(model.priorRating, "low");
   assert.equal(model.priorSummary, summary);
+  assert.equal(model.priorSummaryHeader, `Previous summary · model-written text · ${summary.length} characters`);
   assert.match(model.revisionNote, /only if the contract hasn't changed/);
   assert.match(model.approvalNote, /requires legal approval/);
   assert.deepEqual(model.laterSteps, view.later_steps);
   assert.match(model.effectsNote, /stay as they are/);
-  for (const label of [model.status, model.priorRating, model.writtenRating, model.approvalNote]) {
+  for (const label of [model.status, model.priorRating, model.writtenRating, model.approvalNote, model.priorSummaryHeader!]) {
     assert.ok(!label.includes(summary));
   }
 });
@@ -40,6 +41,7 @@ test("no prior rating is removal, with legal approval", () => {
   const model = card({ ...view, record: { ...view.record!, prior: null } });
   assert.equal(model.priorRating, "No rating");
   assert.equal(model.priorSummary, null);
+  assert.equal(model.priorSummaryHeader, null);
   assert.match(model.approvalNote, /requires legal approval/);
 });
 
@@ -92,4 +94,10 @@ test("revision changes, uncertainty and duplicate requests have plain explanatio
 
 test("missing written-rating evidence is labelled unavailable, never invented", () => {
   assert.equal(undoCardModel({ ...step, verification: null }, view, ["case_manager"], "contract_review").writtenRating, "Unavailable");
+});
+
+test("the summary header counts code points, as the server does", () => {
+  const emoji = "Risk 🚩 noted";
+  const model = card({ ...view, record: { ...view.record!, prior: { ...view.record!.prior!, summary: emoji } } });
+  assert.equal(model.priorSummaryHeader, "Previous summary · model-written text · 12 characters");
 });

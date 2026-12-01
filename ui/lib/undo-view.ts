@@ -1,5 +1,6 @@
 // Pure presentation of captured undo state. Only the API can authorize a reversal.
 import type { StepView, UndoView } from "./api-types.ts";
+import { freeTextHeader } from "./approval-view.ts";
 
 const REASONS: Record<string, string> = {
   not_found: "This step was not found, or belongs to another tenant.",
@@ -34,6 +35,8 @@ export type UndoCardModel = {
   writtenRating: string;
   priorRating: string;
   priorSummary: string | null;
+  // Collapsed header: label and length only, like the approval card; the text shows on expand.
+  priorSummaryHeader: string | null;
   revisionNote: string;
   approvalNote: string;
   laterSteps: UndoView["later_steps"];
@@ -69,6 +72,9 @@ export function undoCardModel(
     writtenRating: rating(written),
     priorRating: record && matches ? rating(record.prior?.risk_level ?? "none") : "Unavailable",
     priorSummary: record && matches && record.prior ? record.prior.summary : null,
+    priorSummaryHeader: record && matches && record.prior
+      ? freeTextHeader("Previous summary · model-written text", [...record.prior.summary].length)
+      : null,
     revisionNote: "Undo succeeds only if the contract hasn't changed since this rating was written. The check happens when the restoration is applied.",
     approvalNote: record?.prior === null || record?.prior?.risk_level === "low"
       ? "Restoring this rating requires legal approval. Requesting undo starts that review."

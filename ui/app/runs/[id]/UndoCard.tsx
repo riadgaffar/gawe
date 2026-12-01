@@ -36,7 +36,7 @@ export function UndoCard({ runId, stepId, card }: { runId: string; stepId: strin
         <p className="notice wait">{card.effectsNote}</p>
       </div>
       {card.priorSummary !== null && <details>
-        <summary>Previous summary · model-written text</summary><pre>{card.priorSummary}</pre>
+        <summary>{card.priorSummaryHeader}</summary><pre>{card.priorSummary}</pre>
       </details>}
       <input type="hidden" name="run_id" value={runId} />
       <input type="hidden" name="step_id" value={stepId} />
