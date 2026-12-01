@@ -60,6 +60,35 @@ Contract review can use a Salesforce Developer Edition org or sandbox instead of
 where probes against your org proved the guarantees they rely on; signatures are only prepared.
 Setup: [docs/salesforce.md](docs/salesforce.md).
 
+## Which models work
+
+Only Claude models, through the Anthropic API, for now. `GAWE_LLM_PROVIDER` accepts two values:
+- `anthropic` (the default) needs `ANTHROPIC_API_KEY` and `GAWE_LLM_MODEL` in `.env`.
+- `demo` is the scripted model behind `make demo`. It answers only the demo's documents.
+
+The API refuses to start with anything else.
+
+Measured so far:
+- **Claude Sonnet 5.5** is what the benchmarks ran on.
+- **Claude Haiku 5.5** was compared in M18. It wasn't accurate enough as the Reader.
+- **Claude Opus 5.5** has a price in `bench/prices.yaml` but hasn't been measured.
+
+See [docs/results.md](docs/results.md). Policy holds whichever model plans, but a model's
+accuracy, and how often it's fooled into asking for something policy then stops, differ by
+model.
+
+OpenAI, Gemini and local models aren't supported. Adding one means a provider class with one
+method, `LLMProvider.complete(request)` in `src/gawe/llm/provider.py`:
+- return JSON text that follows `request.output_schema`. GAWE checks the answer against the
+  schema itself, so a provider without a structured-output mode works, with more failed
+  attempts;
+- report the input and output token counts;
+- raise `LLMUnavailableError` for a failure worth retrying, and `LLMOutputError` when the model
+  refuses, stops early or returns no text.
+
+Then add it to `_provider_from_env` in `src/gawe/api/main.py`. To benchmark it, give its model a
+price row in `bench/prices.yaml`; the harness refuses to guess a price.
+
 ## What it enforces
 
 - **Plans are untrusted.** Structure, tools, dependencies and argument types are validated before

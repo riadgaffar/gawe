@@ -116,6 +116,9 @@ and the demo's mock systems; `make down` stops Postgres.
 ## What you need
 
 Python 3.12 or newer, Docker, Node 22.6 or newer for the UI, and an Anthropic API key.
+GAWE works only with Claude models today; the README's
+[Which models work](../README.md#which-models-work) says which were measured and what adding
+another provider takes.
 
 Postgres runs in a container on port 5432, so nothing else may be using that port: stop a local
 Postgres, or another GAWE checkout's (`make down` in that folder), before you start.
