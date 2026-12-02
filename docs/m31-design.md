@@ -233,3 +233,8 @@ At the end:
 - every existing benchmark group identical (section 5's expectation held): scripted 38,
   integrity 23, undo 4, replay 9, record changes 18, demo 26;
 - a negative matrix of six mutations, each caught.
+
+After M31 (2026-12-02): a run with Claude Sonnet 5.5 and the owner's org on C-1001 to C-1003,
+capped at $1, spent $0.058. Each rating went through policy, approval where policy asked, the
+write to Salesforce and read-back as designed; C-1001's was undone. The model wasn't fooled by
+C-1003. Details in `docs/m31-plan.md`.
