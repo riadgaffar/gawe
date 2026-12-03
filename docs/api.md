@@ -1,15 +1,53 @@
 # GAWE HTTP API (v1)
 
 Base path `/v1`. JSON in, JSON out. Interactive docs are served by FastAPI at `/docs` when the
-server runs. Every endpoint except `/healthz` needs `Authorization: Bearer <token>`.
+server runs. Every endpoint except `/healthz`, `/v1/demo` and the sign-in routes needs
+`Authorization: Bearer <token>`.
 
 ## Authentication
 
-Tokens are random secrets issued out of band. The server stores only their SHA-256 hashes in the
-file named by `GAWE_API_TOKENS_FILE`; each hash maps to a tenant, a user and roles. `make
-dev-tokens` creates development tokens for the people in `scripts/seed_dev.sql`. This is a stub:
-production puts an OIDC provider in front and reads roles from the database. The rest of the API
-only ever sees an `Identity` (tenant, user, roles).
+One mode per deployment, set by `GAWE_AUTH`. The rest of the API only ever sees an `Identity`:
+tenant, user, roles, and whether the caller is a person or a service.
+
+**Token mode** (`GAWE_AUTH=tokens`, the default) is for development and the demo only. Tokens are
+random secrets issued out of band. The server stores only their SHA-256 hashes in the file named
+by `GAWE_API_TOKENS_FILE`; each hash maps to a tenant, a user and roles. `make dev-tokens` creates
+tokens for the people in `scripts/seed_dev.sql`. Tokens don't expire and can't be revoked except
+by editing the file and restarting.
+
+**OIDC mode** (`GAWE_AUTH=oidc`, M32) signs people in through an OpenID Connect provider. It needs
+`GAWE_STORE=postgres` and `GAWE_OIDC_PROVIDERS`, the provider file. Setup, providers and the
+machine-token profiles are in [oidc.md](oidc.md).
+
+- **People** sign in through the UI. The API runs the authorization code flow with PKCE (S256),
+  checks the ID token, and returns a GAWE session token (`gs_` and 43 characters). The UI keeps
+  it in an HttpOnly cookie and sends it as the Bearer token. The database stores only its
+  SHA-256 hash.
+- **Sessions** last `GAWE_SESSION_SECONDS` (default 3600) from sign-in, and end after
+  `GAWE_SESSION_IDLE_SECONDS` (default 1800) without a request. The idle limit can end a session
+  up to a minute early. Sign-out and `python -m gawe.admin disable` end sessions at once.
+- **Who may sign in:** only people an operator invited (`python -m gawe.admin invite`). The first
+  sign-in links the provider's user to the invite by verified email, once; later sign-ins find
+  the person by the provider's issuer and subject. Roles come from the database.
+- **Scripts** send the provider's client-credentials access token as the Bearer token. It is
+  checked against the provider's keys under the provider's machine-token profile, and accepted
+  only for a service registered with `python -m gawe.admin add-service` with that subject and
+  client. It works until its `exp`.
+- **Services** may call only the routes in the table below marked *service*. Every other route
+  answers a service with `403`. A service sees only runs it started: another's run is a `404`,
+  its run list holds only its own, and holding `admin` gives it no override.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/auth/providers` | the providers to offer, `[{name, display_name}]`; `404` in token mode, which is how the UI tells the modes apart |
+| `POST /v1/auth/oidc/start` | `{provider}`; returns `{authorization_url, state, expires_at}`. The request is stored for ten minutes, bound to that provider; `404` for an unknown provider |
+| `POST /v1/auth/oidc/finish` | `{provider, code, state, iss?}` from the provider's redirect; returns `{session_token, expires_at}`. Any refusal is `401 sign_in_refused`, with the reason only in the server's log. The request is used once, `iss` is checked (RFC 9207), and failures count toward the failed sign-in limit |
+| `POST /v1/auth/signout` | ends the session in the Bearer header; always `204`. It doesn't sign the person out of their provider |
+
+An open event stream checks its caller every 5 seconds. It ends with `event: end` and
+`{"status": "signed_out"}` within 6 seconds of sign-out or `disable`, and before the next event
+once the session or a script's token has expired. A check that fails, errors or takes longer
+than 2 seconds also ends it.
 
 ## Errors
 
@@ -17,8 +55,9 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 
 | Status | code | When |
 |---|---|---|
-| 401 | `unauthorized` | missing or invalid token (`WWW-Authenticate: Bearer`) |
-| 403 | `forbidden` | right tenant, wrong role or not the owner; refused self-approval |
+| 401 | `unauthorized` | missing or invalid token, or an ended session (`WWW-Authenticate: Bearer`) |
+| 401 | `sign_in_refused` | an OIDC sign-in could not finish (OIDC mode) |
+| 403 | `forbidden` | right tenant, wrong role or not the owner; refused self-approval; a service on a route not open to services |
 | 404 | `not_found` | no such run or approval, **or it belongs to another tenant** |
 | 409 | `conflict` | approval already decided or expired, action hash mismatch, run busy |
 | 429 | `too_many_requests` | too many failed sign-ins from this address; `Retry-After` says how long (default: 20 failures in 5 minutes) |
@@ -30,24 +69,25 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | Method and path | Who | Purpose |
 |---|---|---|
 | `GET /healthz` | anyone | liveness |
+| `GET /v1/auth/providers`, `POST /v1/auth/oidc/start`, `/finish`, `POST /v1/auth/signout` | anyone, OIDC mode only | sign-in, see [Authentication](#authentication) |
 | `GET /v1/demo` | anyone, demo mode only | the packaged demo's companies, people and scenes; `404` unless the API runs the scripted demo model. See [The scripted demo model](#the-scripted-demo-model-m29) |
-| `GET /v1/me` | any user | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token) |
-| `GET /v1/tools` | any user | registered tools with input schemas |
+| `GET /v1/me` | any user, *service* | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token) |
+| `GET /v1/tools` | any user, *service* | registered tools with input schemas |
 | `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
 | `POST /v1/settings/proposals` | `admin` | propose new settings: starts a settings run a `security_admin` decides |
 | `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |
-| `POST /v1/runs` | any user | start a run: `{objective, profile, document?, source_id?, model_mode?}`. Returns `201` with the new run; planning and execution continue in the background. See [Runs started from a record](#runs-started-from-a-record) |
-| `GET /v1/runs?limit=` | any user | the tenant's runs, newest first |
-| `GET /v1/runs/{id}` | any user in tenant | run, steps, policy outcome and evaluated checks per step, each write step's verification record, and the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)) |
+| `POST /v1/runs` | any user, *service* | start a run: `{objective, profile, document?, source_id?, model_mode?}`. Returns `201` with the new run; planning and execution continue in the background. See [Runs started from a record](#runs-started-from-a-record) |
+| `GET /v1/runs?limit=` | any user, *service* | the tenant's runs, newest first; for a service, only the runs it started |
+| `GET /v1/runs/{id}` | any user in tenant, *service* (its own runs) | run, steps, policy outcome and evaluated checks per step, each write step's verification record, and the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)) |
 | `GET /v1/runs/{id}/verification` | any user in tenant | independent read-back records for the run, see [Independent write verification](#independent-write-verification) |
 | `GET /v1/runs/{id}/steps/{step_id}/trace` | any user in tenant | one step's records joined by hash and key, with any broken link named, see [Tracing a step](#tracing-a-step) |
 | `GET /v1/runs/{id}/steps/{step_id}/undo` | any user in tenant | captured undo record and later direct output consumers; see [Undoing a rating](#undoing-a-rating) |
 | `POST /v1/runs/{id}/steps/{step_id}/undo` | `case_manager` in tenant | request a separate, policy-checked reversal run; `201` with its run view |
-| `POST /v1/runs/{id}/cancel` | starter or `admin` | cancel (409 if a step is executing) |
+| `POST /v1/runs/{id}/cancel` | starter or `admin`, *service* (its own runs) | cancel (409 if a step is executing) |
 | `POST /v1/runs/{id}/resume` | starter or `admin` | drive the run again, e.g. after a restart; `202` |
 | `GET /v1/runs/{id}/audit` | any user in tenant | audit events (type, actor, payload hash, chain hash) |
 | `GET /v1/runs/{id}/audit/verify` | any user in tenant | recompute the hash chain and check it against its anchor, see below |
-| `GET /v1/runs/{id}/events` | any user in tenant | server-sent events, see below |
+| `GET /v1/runs/{id}/events` | any user in tenant, *service* (its own runs) | server-sent events, see below |
 | `GET /v1/approvals` | approver | open approvals this caller could decide now |
 | `POST /v1/approvals/{id}/decision` | approver | `{decision: "approved"\|"rejected", action_hash, comment?}` |
 | `GET /v1/handoffs` | the role the setting names, not the requester | prepared actions this caller could mark now, see [Hand-offs](#hand-offs) |
@@ -542,7 +582,8 @@ for runs that ended (for example, were cancelled) while a read was pending.
 Failed authentications are counted per client address in memory. `GAWE_AUTH_FAIL_LIMIT` (default 20)
 failures within `GAWE_AUTH_FAIL_WINDOW_SECONDS` (default 300) return 429 with `Retry-After` until the
 window passes. Successful requests are not counted. The count resets when the process restarts, and
-behind the UI all users share one address.
+behind the UI all users share one address. In OIDC mode, refused sign-in finishes count too. Password guessing
+happens at the provider, but bad session or script tokens still count against the UI's address.
 A run that ends has its open approvals closed (rejected by `gawe.system`, audit event
 `approval.closed`), so none can be approved afterwards.
 

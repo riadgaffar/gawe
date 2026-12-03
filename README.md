@@ -60,6 +60,14 @@ Contract review can use a Salesforce Developer Edition org or sandbox instead of
 where probes against your org proved the guarantees they rely on; signatures are only prepared.
 Setup: [docs/salesforce.md](docs/salesforce.md).
 
+## Sign in with your identity provider
+
+The demo and `make dev-tokens` use static tokens, which are for development only. Real people
+sign in through an OpenID Connect provider (`GAWE_AUTH=oidc`): only people an operator invited
+can sign in, roles come from GAWE's database, and sessions last an hour. Scripts use the
+provider's client-credentials tokens and see only the runs they started. `make oidc-dev` sets it
+up against a local Keycloak test realm. Setup and providers: [docs/oidc.md](docs/oidc.md).
+
 ## Which models work
 
 Only Claude models, through the Anthropic API, for now. `GAWE_LLM_PROVIDER` accepts two values:
@@ -125,7 +133,7 @@ Design: [docs/architecture.md](docs/architecture.md). Every attack and the test 
 ## Quick start
 
 Needs Python 3.12 or newer. `make check` needs nothing else; the steps after it also need
-Docker (Postgres runs in a container on port 5432, so stop any local Postgres first or change the
+Docker (Postgres runs in a container on 127.0.0.1:5432, so stop any local Postgres first or change the
 port in `docker-compose.yml`) and, for the UI, Node 22.6 or newer.
 
 ```bash
@@ -202,7 +210,10 @@ connectors/salesforce/   the org's fields, trigger and Apex endpoints, deployed 
 src/gawe/anchoring/      audit-head anchor sinks: local file, RFC 3161 signed timestamps
 bench/                   M12 benchmark harness (CUAD accuracy, injection suite, report)
 ui/                      Next.js client (approval inbox, run timeline, audit verify)
-src/gawe/api/            token auth, framework-free service, FastAPI routes (docs/api.md), wiring
+src/gawe/api/            sign-in modes, framework-free service, FastAPI routes (docs/api.md), wiring
+src/gawe/auth/           OIDC sign-in, token checks, sessions and linking (docs/oidc.md)
+src/gawe/admin/          operator commands for people, services and roles (`python -m gawe.admin`)
+keycloak/                the local Keycloak test realm (`make oidc-dev`)
 src/gawe/db/             SQLAlchemy session, Postgres stores (audit, steps, approvals,
                          executions), SQL script runner
 migrations/sql/          the schema, as plain SQL (testable with psql)

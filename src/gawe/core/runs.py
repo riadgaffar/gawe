@@ -88,8 +88,11 @@ class RunStore(Protocol):
 
     def get(self, run_id: str) -> RunRecord: ...
 
-    def list_for_tenant(self, tenant_id: str, *, limit: int = 50) -> list[RunRecord]:
-        """The tenant's runs, newest first."""
+    def list_for_tenant(
+        self, tenant_id: str, *, limit: int = 50, acting_user_id: str | None = None
+    ) -> list[RunRecord]:
+        """The tenant's runs, newest first; with `acting_user_id`, only the runs that user
+        started, filtered before the limit (M32: a service sees only its own runs)."""
         ...
 
     def list_by_status(
@@ -131,9 +134,16 @@ class InMemoryRunStore:
             except KeyError:
                 raise RunNotFoundError(f"no run {run_id}") from None
 
-    def list_for_tenant(self, tenant_id: str, *, limit: int = 50) -> list[RunRecord]:
+    def list_for_tenant(
+        self, tenant_id: str, *, limit: int = 50, acting_user_id: str | None = None
+    ) -> list[RunRecord]:
         with self._lock:
-            mine = [r for r in self._runs.values() if r.tenant_id == tenant_id]
+            mine = [
+                r
+                for r in self._runs.values()
+                if r.tenant_id == tenant_id
+                and (acting_user_id is None or r.acting_user_id == acting_user_id)
+            ]
         return sorted(mine, key=lambda r: r.created_at, reverse=True)[:limit]
 
     def list_by_status(

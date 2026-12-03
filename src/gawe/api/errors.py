@@ -39,6 +39,13 @@ class UnauthorizedError(ApiError):
     code = "unauthorized"
 
 
+class SignInRefusedError(ApiError):
+    """M32: a sign-in that can't finish. Why is logged as a fixed code, never answered."""
+
+    status = 401
+    code = "sign_in_refused"
+
+
 class TooManyRequestsError(ApiError):
     status = 429
     code = "too_many_requests"

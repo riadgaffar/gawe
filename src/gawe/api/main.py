@@ -21,12 +21,18 @@ inside this process; GAWE_VERIFICATION_DEADLINE_SECONDS (default 300, 30-3600, l
 interval) sets the read-back deadline; GAWE_MAINTENANCE_BATCH_SIZE (default 50) and
 GAWE_MAINTENANCE_MAX_JOBS (default 500) bound one tick. See gawe.maintenance.settings.
 
+Sign-in (M32): GAWE_AUTH=tokens|oidc, one per deployment (default tokens). Token mode needs
+GAWE_API_TOKENS_FILE. OIDC mode needs GAWE_STORE=postgres and GAWE_OIDC_PROVIDERS (the provider
+file, see gawe.auth.providers, whose client secrets come from the variables it names); optional
+GAWE_SESSION_SECONDS (default 3600) and GAWE_SESSION_IDLE_SECONDS (default 1800).
+
 With GAWE_STORE=memory nothing survives a restart; it is for local demos only.
 """
 
 import importlib
 import logging
 import os
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -105,12 +111,58 @@ def _provider_from_env() -> Any:
     return AnthropicProvider()
 
 
+def _oidc_from_env(engine: Any) -> tuple[Any, Any]:
+    """OIDC mode's authenticator and sign-in flow. Reads the provider file, checks each
+    provider's discovery document, and checks every provider's tenant exists."""
+    import httpx
+    from sqlalchemy import text
+
+    from gawe.auth.authenticator import OidcAuthenticator
+    from gawe.auth.flow import SignInFlow
+    from gawe.auth.oidc.errors import ProviderError
+    from gawe.auth.providers import connect, load_providers
+    from gawe.auth.roles import DatabaseRoleResolver
+    from gawe.auth.sessions import SessionPolicy, SessionStore
+
+    try:
+        policy = SessionPolicy(
+            absolute=timedelta(seconds=_int_env("GAWE_SESSION_SECONDS", 3600)),
+            idle=timedelta(seconds=_int_env("GAWE_SESSION_IDLE_SECONDS", 1800)),
+        )
+    except ValueError as exc:
+        raise ConfigError(f"session settings: {exc}") from exc
+    client = httpx.Client()
+    try:
+        providers = connect(load_providers(Path(_required("GAWE_OIDC_PROVIDERS"))), client)
+    except ProviderError as exc:
+        raise ConfigError(str(exc)) from exc
+    with engine.connect() as conn:
+        for p in providers.values():
+            found = conn.execute(
+                text("SELECT 1 FROM tenants WHERE id = CAST(:t AS uuid)"),
+                {"t": p.config.tenant_id},
+            ).first()
+            if found is None:
+                raise ConfigError(f"provider {p.config.name!r}: its tenant doesn't exist")
+    sessions = SessionStore(engine, policy)
+    authenticator = OidcAuthenticator(engine, sessions, providers, DatabaseRoleResolver(engine))
+    log.info("sign-in is OIDC, with %d provider(s)", len(providers))
+    return authenticator, SignInFlow(engine, providers, sessions, client)
+
+
 def create_app_from_env() -> Any:
     from gawe.api.app import create_app
 
     bundle = _load_bundle(_required("GAWE_APP"))
     provider = _provider_from_env()
+    auth_kind = os.environ.get("GAWE_AUTH", "tokens").strip().lower()
+    if auth_kind not in ("tokens", "oidc"):
+        raise ConfigError("GAWE_AUTH must be 'tokens' or 'oidc'")
     store_kind = os.environ.get("GAWE_STORE", "postgres").strip().lower()
+    if auth_kind == "oidc" and store_kind != "postgres":
+        # D3: sessions, invites and links must survive a restart and be shared by workers.
+        raise ConfigError("GAWE_AUTH=oidc needs GAWE_STORE=postgres")
+    engine = None
     if store_kind == "memory":
         stores = memory_stores()
     elif store_kind == "postgres":
@@ -122,7 +174,8 @@ def create_app_from_env() -> Any:
                 "the API is connecting as the database owner; run `make app-role` and set "
                 "GAWE_APP_DB_PASSWORD so it uses the limited gawe_app role"
             )
-        stores = postgres_stores(make_engine(url))
+        engine = make_engine(url)
+        stores = postgres_stores(engine)
     else:
         raise ConfigError("GAWE_STORE must be 'memory' or 'postgres'")
 
@@ -166,6 +219,11 @@ def create_app_from_env() -> Any:
     if os.environ.get("GAWE_AUTO_RESUME", "1") != "0":
         service.recover_interrupted()  # pick up runs a previous process left unfinished
     origins = [o.strip() for o in os.environ.get("GAWE_CORS_ORIGINS", "").split(",") if o.strip()]
+    sign_in = None
+    if auth_kind == "oidc":
+        authenticator, sign_in = _oidc_from_env(engine)
+    else:
+        authenticator = TokenAuthenticator.from_file(Path(_required("GAWE_API_TOKENS_FILE")))
     return create_app(
         throttle=FailureThrottle(
             limit=_int_env("GAWE_AUTH_FAIL_LIMIT", DEFAULT_LIMIT),
@@ -173,7 +231,8 @@ def create_app_from_env() -> Any:
         ),
         service=service,
         demo=demo,
-        authenticator=TokenAuthenticator.from_file(Path(_required("GAWE_API_TOKENS_FILE"))),
+        authenticator=authenticator,
+        sign_in=sign_in,
         cors_origins=origins,
         maintenance_interval=maintenance.interval_seconds,
     )

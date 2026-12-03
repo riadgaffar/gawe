@@ -3,9 +3,25 @@
 import { revalidatePath } from "next/cache";
 import { fieldsFor, problemText, readForm } from "@/lib/settings-view";
 import { undoReason } from "@/lib/undo-view";
+import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { ApiError } from "@/lib/api-client";
-import { clearToken, clientFor, requireSession, setToken } from "@/lib/session";
+import {
+  isProviderName,
+  SIGNIN_COOKIE,
+  SIGNIN_COOKIE_PATH,
+  SIGNIN_COOKIE_SECONDS,
+  signInCookie,
+} from "@/lib/oidc-view";
+import {
+  authClient,
+  clearToken,
+  clientFor,
+  cookieSecure,
+  getToken,
+  requireSession,
+  setToken,
+} from "@/lib/session";
 
 export type ActionState = { error?: string; ok?: string; problems?: string[]; link?: string } | null;
 
@@ -44,9 +60,42 @@ export async function login(_prev: ActionState, form: FormData): Promise<ActionS
   redirect("/runs");
 }
 
+// M32: starts a sign-in at one provider. The API stores the request; this browser keeps the
+// provider and state in a short cookie that only the callback path receives.
+export async function beginSignIn(form: FormData): Promise<void> {
+  const provider = text(form, "provider");
+  if (!isProviderName(provider)) redirect("/login?error=failed");
+  let started: { authorization_url: string; state: string };
+  try {
+    started = await authClient().start(provider);
+  } catch (error) {
+    redirect(`/login?error=${error instanceof ApiError && error.status === 0 ? "unreachable" : "failed"}`);
+  }
+  (await cookies()).set(SIGNIN_COOKIE, signInCookie(provider, started.state), {
+    httpOnly: true,
+    sameSite: "lax", // sent on the provider's redirect back, a top-level navigation
+    path: SIGNIN_COOKIE_PATH,
+    secure: cookieSecure(),
+    maxAge: SIGNIN_COOKIE_SECONDS,
+  });
+  redirect(started.authorization_url);
+}
+
+// Ends the GAWE session (OIDC mode) and clears the cookie. It doesn't sign the person out of
+// their provider, which would end their other apps' sessions too; the sign-in page says so.
 export async function logout(): Promise<void> {
+  const token = await getToken();
+  let oidc = false;
+  if (token) {
+    try {
+      oidc = (await authClient().providers()) !== null;
+      if (oidc) await authClient().signOut(token);
+    } catch {
+      // The cookie goes either way; the session ends at its idle or absolute limit.
+    }
+  }
   await clearToken();
-  redirect("/login");
+  redirect(oidc ? "/login?signed_out=1" : "/login");
 }
 
 async function documentFrom(form: FormData): Promise<string | undefined | { error: string }> {

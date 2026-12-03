@@ -15,6 +15,7 @@ node_modules/
 .demo-data/
 .anchors/
 .bench-data/
+.oidc-dev/
 bench-results/
 
 # UI build info

@@ -1,0 +1,170 @@
+"""`make oidc-dev`: try OIDC sign-in locally against the Keycloak test realm (M32, design D9).
+
+1. Starts Keycloak (`docker compose --profile oidc up -d keycloak`) and waits for the realm.
+2. Checks the database it will change: the one `GAWE_DATABASE_URL` (or `GAWE_DB_*`) names. It
+   prints which one, needs migration 0014, and asks first (`--yes` skips the question). It
+   doesn't check that the database is local: point it only at a development database. It never
+   migrates anything itself.
+3. Writes the provider file to .oidc-dev/providers.json (ignored by git).
+4. Invites the realm's two people (alice@dev.test as case_manager, bob@dev.test as
+   legal_reviewer) and registers both script clients as services. Safe to run again: people
+   already linked and services already registered are left as they are.
+5. Prints the lines to add to .env. It never edits .env.
+
+The realm's passwords and secrets are public test fixtures. They work wherever the realm is
+imported; docker-compose.yml keeps this Keycloak on 127.0.0.1 (see keycloak/README.md).
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import jwt
+from sqlalchemy import text
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from gawe.admin import commands  # noqa: E402
+from gawe.db.session import database_url, make_engine  # noqa: E402
+
+REALM_FILE = ROOT / "keycloak" / "gawe-realm.json"
+OUT_DIR = ROOT / ".oidc-dev"
+ISSUER = "http://localhost:8080/realms/gawe"
+CALLBACK = "http://localhost:3000/auth/callback/keycloak"
+SECRET_ENV = "GAWE_OIDC_KEYCLOAK_SECRET"
+PEOPLE = (("alice@dev.test", "case_manager"), ("bob@dev.test", "legal_reviewer"))
+SCRIPTS = ("gawe-script-a", "gawe-script-b")
+
+
+def client_secrets() -> dict[str, str]:
+    realm = json.loads(REALM_FILE.read_text(encoding="utf-8"))
+    return {c["clientId"]: c["secret"] for c in realm["clients"] if "secret" in c}
+
+
+def start_keycloak(wait_seconds: float) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["docker", "compose", "--profile", "oidc", "up", "-d", "keycloak"], cwd=ROOT, check=True
+    )
+    deadline = time.monotonic() + wait_seconds
+    url = f"{ISSUER}/.well-known/openid-configuration"
+    while time.monotonic() < deadline:
+        try:
+            if httpx.get(url, timeout=3).status_code == 200:
+                return
+        except httpx.HTTPError:
+            pass
+        time.sleep(2)
+    raise SystemExit(f"Keycloak didn't answer at {url} within {wait_seconds:.0f} seconds")
+
+
+def service_subject(client: str, secret: str) -> str:
+    """A script's service-account user ID: the `sub` of a token it gets for itself."""
+    meta = httpx.get(f"{ISSUER}/.well-known/openid-configuration", timeout=10).json()
+    response = httpx.post(
+        meta["token_endpoint"],
+        data={"grant_type": "client_credentials"},
+        auth=(client, secret),
+        timeout=10,
+    )
+    response.raise_for_status()
+    claims = jwt.decode(response.json()["access_token"], options={"verify_signature": False})
+    return str(claims["sub"])
+
+
+def check_target(engine: Any, tenant: str, yes: bool) -> str:
+    url = engine.url
+    print(f"database {url.database} on {url.host}:{url.port}, tenant {tenant}")
+    with engine.connect() as conn:
+        has_identity = conn.execute(text("SELECT to_regclass('user_identities')")).scalar()
+        if has_identity is None:
+            raise SystemExit("this database has no migration 0014 yet; run `make migrate` first")
+        tenant_id = commands.resolve_tenant(conn, tenant)
+    if not yes:
+        print("Invite the realm's people and register its scripts here? [y/N] ", end="", flush=True)
+        if sys.stdin.readline().strip().lower() not in {"y", "yes"}:
+            raise SystemExit("nothing changed")
+    return tenant_id
+
+
+def registered(engine: Any, subject: str) -> bool:
+    with engine.connect() as conn:
+        return (
+            conn.execute(
+                text("SELECT 1 FROM user_identities WHERE issuer = :i AND subject = :s"),
+                {"i": ISSUER, "s": subject},
+            ).first()
+            is not None
+        )
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="make oidc-dev", description=__doc__.split("\n")[0])
+    parser.add_argument("--tenant", default="dev-tenant", help="tenant id or name")
+    parser.add_argument("--yes", action="store_true", help="don't ask before writing")
+    parser.add_argument("--no-start", action="store_true", help="Keycloak is already running")
+    parser.add_argument("--wait", type=float, default=120.0)
+    args = parser.parse_args(argv)
+
+    if not args.no_start:
+        start_keycloak(args.wait)
+    secrets = client_secrets()
+    engine = make_engine(database_url())
+    tenant_id = check_target(engine, args.tenant, args.yes)
+
+    OUT_DIR.mkdir(exist_ok=True)
+    providers = OUT_DIR / "providers.json"
+    provider = {
+        "name": "keycloak",
+        "display_name": "Keycloak (local test realm)",
+        "issuer": ISSUER,
+        "client_id": "gawe-ui",
+        "client_secret_env": SECRET_ENV,
+        "redirect_uri": CALLBACK,
+        "tenant_id": tenant_id,
+        "machine_profile": "keycloak",
+        "api_audience": "gawe-api",
+    }
+    providers.write_text(json.dumps({"providers": [provider]}, indent=2) + "\n", encoding="utf-8")
+    print(f"wrote {providers.relative_to(ROOT)}")
+
+    for email, role in PEOPLE:
+        try:
+            commands.invite(engine, tenant_id, email, roles=[role])
+            print(f"invited {email} ({role})")
+        except commands.AdminError as exc:
+            print(f"left {email} as is: {exc}")
+    for client in SCRIPTS:
+        subject = service_subject(client, secrets[client])
+        if registered(engine, subject):
+            print(f"left {client} as is: already registered")
+            continue
+        commands.add_service(
+            engine,
+            tenant_id,
+            issuer=ISSUER,
+            subject=subject,
+            client_id=client,
+            display_name=client,
+            roles=["case_manager"],
+        )
+        print(f"registered {client} as a service")
+
+    print("\nAdd these lines to .env (this script doesn't edit it), then restart `make api`:\n")
+    print("GAWE_AUTH=oidc")
+    print(f"GAWE_OIDC_PROVIDERS={providers}")
+    print(f"{SECRET_ENV}={secrets['gawe-ui']}")
+    print("\nThe sign-in page then shows 'Sign in with Keycloak (local test realm)'. The test")
+    print("people's passwords are in keycloak/gawe-realm.json. Remove the lines to go back to")
+    print("token mode.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

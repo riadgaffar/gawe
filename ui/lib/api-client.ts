@@ -92,6 +92,55 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
   };
 }
 
+/** M32: the sign-in calls, which need no token (signOut sends the one it ends). */
+export type SignInStart = { authorization_url: string; state: string; expires_at: string };
+export type SignInFinish = { session_token: string; expires_at: string };
+
+export function createAuthClient(options: { baseUrl: string; fetchImpl?: FetchLike }) {
+  const base = options.baseUrl.replace(/\/+$/, "");
+  const doFetch: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
+
+  async function send(method: string, path: string, body?: unknown, token?: string): Promise<Response> {
+    try {
+      return await doFetch(base + path, {
+        method,
+        cache: "no-store",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new ApiError(0, "unreachable", "Cannot reach the GAWE API. Is `make api` running?");
+    }
+  }
+
+  async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const response = await send(method, path, body);
+    if (!response.ok) throw await toError(response);
+    return (await response.json()) as T;
+  }
+
+  return {
+    /** The providers to sign in with, or null when the API runs in token mode (404). */
+    providers: async (): Promise<{ name: string; display_name: string }[] | null> => {
+      const response = await send("GET", "/v1/auth/providers");
+      if (response.status === 404) return null;
+      if (!response.ok) throw await toError(response);
+      return (await response.json()) as { name: string; display_name: string }[];
+    },
+    start: (provider: string) => json<SignInStart>("POST", "/v1/auth/oidc/start", { provider }),
+    finish: (input: { provider: string; code: string; state: string; iss?: string }) =>
+      json<SignInFinish>("POST", "/v1/auth/oidc/finish", input),
+    /** Ends the GAWE session behind `token`. Token mode has no such route; that's fine. */
+    signOut: async (token: string): Promise<void> => {
+      const response = await send("POST", "/v1/auth/signout", undefined, token);
+      if (!response.ok && response.status !== 404) throw await toError(response);
+    },
+  };
+}
+
 async function toError(response: Response): Promise<ApiError> {
   let code = "error";
   let message = `The API answered ${response.status}.`;

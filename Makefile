@@ -1,4 +1,4 @@
-.PHONY: install lint type test check env up down migrate test-schema test-integration test-live env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
+.PHONY: install lint type test check env up down migrate test-schema test-integration test-live oidc-dev test-oidc-live env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
 
 install:
 	pip install -e ".[dev]"
@@ -117,6 +117,14 @@ app-role:  ## create the limited DB role the API runs as (after `make up migrate
 # Writes ratings to C-1004 only, and puts its rating back. Never part of `make check`.
 test-live:
 	@set -a; . ./.env; set +a; GAWE_LIVE=1 pytest tests/live -v -p no:cacheprovider --no-cov
+
+oidc-dev:  ## M32: local Keycloak, provider file, invites and services; prints the .env lines
+	@set -a; . ./.env; set +a; python scripts/oidc_dev.py $(ARGS)
+
+test-oidc-live:  ## M32: live sign-in tests against the local Keycloak (make oidc-dev first)
+	@set -a; . ./.env; set +a; GAWE_OIDC_LIVE=1 \
+	GAWE_TEST_DATABASE_URL="postgresql+psycopg://$$GAWE_DB_USER:$$GAWE_DB_PASSWORD@localhost:5432/$$GAWE_DB_NAME" \
+	pytest tests/live/test_oidc_keycloak.py -v -p no:cacheprovider --no-cov
 
 check-docs:  ## every threat-model row must name an existing test
 	python scripts/check_threat_model.py

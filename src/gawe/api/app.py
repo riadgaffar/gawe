@@ -4,9 +4,14 @@ There is no business logic here. Authentication happens in one dependency, error
 a uniform `{"error": {"code", "message"}}` body, and validation errors never echo the request
 body (it may hold a confidential document).
 
-Endpoints (all under /v1 except /healthz; every one needs `Authorization: Bearer <token>`):
+Endpoints (all under /v1 except /healthz; every one needs `Authorization: Bearer <token>`
+except /healthz, /v1/demo and the first three auth routes):
 
     GET  /healthz                         liveness, no auth
+    GET  /v1/auth/providers               OIDC mode: the providers to sign in with (M32)
+    POST /v1/auth/oidc/start              OIDC mode: begin a sign-in at one provider
+    POST /v1/auth/oidc/finish             OIDC mode: finish it; answers a GAWE session token
+    POST /v1/auth/signout                 OIDC mode: end the caller's GAWE session
     GET  /v1/tools                        registered tools and their input schemas
     POST /v1/runs                         start a run (planning continues in the background)
     GET  /v1/runs                         the tenant's runs, newest first
@@ -20,14 +25,19 @@ Endpoints (all under /v1 except /healthz; every one needs `Authorization: Bearer
     POST /v1/approvals/{id}/decision      approve or reject, echoing the action hash shown
     GET  /v1/handoffs                     prepared actions the caller could mark (M20)
     POST /v1/handoffs/{run}/{step}        mark one done (optional reference) or not done
+
+The auth routes answer 404 in token mode. In OIDC mode a service (a script with a provider
+token) may call only `SERVICE_ROUTES`, and sees only runs it started (design D7).
 """
 
 import asyncio
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import Depends, FastAPI, Header, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -36,11 +46,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from gawe.api.auth import AuthError, Identity, TokenAuthenticator, parse_bearer
+from gawe.api.auth import Authenticator, AuthError, Identity, parse_bearer
 from gawe.api.errors import (
     ApiError,
     BadRequestError,
+    ForbiddenError,
     NotFoundError,
+    SignInRefusedError,
     TooManyRequestsError,
     UnauthorizedError,
 )
@@ -64,8 +76,32 @@ from gawe.core.audit import AnchorPoint
 from gawe.llm.planner import MAX_OBJECTIVE_CHARS
 from gawe.maintenance.schedule import PeriodicTicker
 
+if TYPE_CHECKING:
+    from gawe.auth.flow import SignInFlow
+
+log = logging.getLogger("gawe.api")
+
 DEFAULT_MAX_BODY_BYTES = 1_500_000
 _SHA256 = r"^[0-9a-f]{64}$"
+
+# M32 (D7): the only routes a service may call. Every other route refuses a service with 403,
+# so a new route stays closed to scripts until it is added here.
+SERVICE_ROUTES = frozenset(
+    {
+        ("GET", "/v1/me"),
+        ("GET", "/v1/tools"),
+        ("POST", "/v1/runs"),
+        ("GET", "/v1/runs"),
+        ("GET", "/v1/runs/{run_id}"),
+        ("POST", "/v1/runs/{run_id}/cancel"),
+        ("GET", "/v1/runs/{run_id}/events"),
+    }
+)
+_SIGNED_OUT = f"event: end\ndata: {json.dumps({'status': 'signed_out'})}\n\n"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class StartRunBody(BaseModel):
@@ -103,6 +139,21 @@ class HandoffBody(BaseModel):
     reference: str | None = Field(default=None, max_length=120)
 
 
+class SignInStartBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+
+
+class SignInFinishBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+    code: str = Field(min_length=1, max_length=4096)
+    state: str = Field(min_length=1, max_length=512)
+    iss: str | None = Field(default=None, min_length=1, max_length=2048)
+
+
 class VerdictBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -112,7 +163,8 @@ class VerdictBody(BaseModel):
 def create_app(
     *,
     service: ApiService,
-    authenticator: TokenAuthenticator,
+    authenticator: Authenticator,
+    sign_in: "SignInFlow | None" = None,
     cors_origins: Sequence[str] = (),
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     poll_interval: float = 1.0,
@@ -121,10 +173,18 @@ def create_app(
     throttle: FailureThrottle | None = None,
     maintenance_interval: float | None = None,
     demo: Mapping[str, Any] | None = None,
+    recheck_interval: float = 5.0,
+    recheck_timeout: float = 2.0,
+    clock: Callable[[], datetime] = _utc_now,
 ) -> FastAPI:
     """With `maintenance_interval`, the service's maintenance runner ticks on that schedule
     for the app's lifetime (first tick at startup), independent of requests. `demo` (M29) is
-    what `GET /v1/demo` answers; without it, that route is not found."""
+    what `GET /v1/demo` answers; without it, that route is not found.
+
+    M32: `sign_in` (OIDC mode) serves the auth routes, which are not found without it. When the
+    authenticator rechecks streams, an open stream checks its caller every `recheck_interval`
+    seconds and ends with `signed_out` when that fails, errors or takes over `recheck_timeout`;
+    before each batch it compares `clock()` with the caller's end time."""
     failures = throttle if throttle is not None else FailureThrottle()
     runner = service.maintenance_runner
     if maintenance_interval is not None and runner is None:
@@ -190,10 +250,20 @@ def create_app(
         if wait is not None:
             raise TooManyRequestsError("too many failed attempts; try again later", wait)
         try:
-            return authenticator.authenticate(parse_bearer(authorization))
+            who = authenticator.authenticate(parse_bearer(authorization))
         except AuthError:
             failures.record_failure(client)
             raise UnauthorizedError("invalid credentials") from None
+        if who.is_service:
+            route = request.scope.get("route")
+            if (request.method, getattr(route, "path", None)) not in SERVICE_ROUTES:
+                raise ForbiddenError("a service can't use this route")
+        return who
+
+    def oidc() -> "SignInFlow":
+        if sign_in is None:  # token mode
+            raise NotFoundError("not found")
+        return sign_in
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -206,6 +276,46 @@ def create_app(
         if demo is None:
             raise NotFoundError("not found")
         return demo
+
+    @app.get("/v1/auth/providers")
+    def auth_providers() -> list[dict[str, str]]:
+        return [{"name": n, "display_name": d} for n, d in oidc().provider_names()]
+
+    @app.post("/v1/auth/oidc/start")
+    def oidc_start(body: SignInStartBody) -> dict[str, str]:
+        from gawe.auth.flow import SignInFailed
+
+        try:
+            started = oidc().start(body.provider)
+        except SignInFailed:
+            raise NotFoundError("provider not found") from None
+        return {
+            "authorization_url": started.authorization_url,
+            "state": started.state,
+            "expires_at": started.expires_at.isoformat(),
+        }
+
+    @app.post("/v1/auth/oidc/finish")
+    def oidc_finish(body: SignInFinishBody, request: Request) -> dict[str, str]:
+        from gawe.auth.flow import SignInFailed
+
+        flow = oidc()
+        client = request.client.host if request.client else "unknown"
+        wait = failures.retry_after(client)
+        if wait is not None:
+            raise TooManyRequestsError("too many failed attempts; try again later", wait)
+        try:
+            signed = flow.finish(body.provider, code=body.code, state=body.state, iss=body.iss)
+        except SignInFailed:
+            failures.record_failure(client)
+            raise SignInRefusedError("sign-in refused") from None
+        return {"session_token": signed.session_token, "expires_at": signed.expires_at.isoformat()}
+
+    @app.post("/v1/auth/signout", status_code=204)
+    def signout(authorization: str | None = Header(default=None)) -> Response:
+        # Always 204: whether a session was open is not revealed.
+        oidc().sign_out(parse_bearer(authorization))
+        return Response(status_code=204)
 
     @app.get("/v1/me")
     def me(who: Identity = Depends(identity)) -> MeView:
@@ -353,12 +463,33 @@ def create_app(
             start = max(start, int(last_event_id))
         # The first page is fetched before streaming starts so a bad id or tenant gets a 404.
         first = await run_in_threadpool(service.events_after, who, run_id, after_seq=start)
+        token = parse_bearer(request.headers.get("authorization"))
+
+        def ended() -> bool:
+            return who.ends_at is not None and clock() >= who.ends_at
+
+        async def still_allowed() -> bool:
+            # M32 (D2): fails closed; an error or a slow answer ends the stream.
+            try:
+                return bool(
+                    await asyncio.wait_for(
+                        run_in_threadpool(authenticator.recheck, who, token),
+                        timeout=recheck_timeout,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - any failure ends the stream
+                log.warning("an open stream's recheck failed; ending it")
+                return False
 
         async def stream() -> AsyncIterator[str]:
             page, seq = first, start
             deadline = time.monotonic() + max_stream_seconds
             quiet_since = time.monotonic()
+            next_check = time.monotonic() + recheck_interval
             while True:
+                if ended():
+                    yield _SIGNED_OUT
+                    return
                 for event in page.events:
                     seq = event.seq
                     quiet_since = time.monotonic()
@@ -372,6 +503,11 @@ def create_app(
                     quiet_since = time.monotonic()
                     yield ": keepalive\n\n"
                 await asyncio.sleep(poll_interval)
+                if authenticator.rechecks_streams and time.monotonic() >= next_check:
+                    next_check = time.monotonic() + recheck_interval
+                    if not await still_allowed():
+                        yield _SIGNED_OUT
+                        return
                 try:
                     page = await run_in_threadpool(service.events_after, who, run_id, after_seq=seq)
                 except ApiError:

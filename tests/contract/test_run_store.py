@@ -168,6 +168,19 @@ def test_list_for_tenant_is_newest_first_and_scoped(store: RunStore) -> None:
     assert len(store.list_for_tenant(TENANT, limit=1)) == 1
 
 
+def test_list_for_tenant_by_starter_filters_before_the_limit(store: RunStore) -> None:
+    # M32: a service's list. Bob's run is the oldest; newer runs by Alice come first otherwise.
+    bobs = make_run(acting_user_id=BOB, created_at=T0 - timedelta(days=1))
+    store.add(bobs)
+    for hours in range(3):
+        store.add(make_run(created_at=T0 + timedelta(hours=hours)))
+    assert [r.run_id for r in store.list_for_tenant(TENANT, limit=1, acting_user_id=BOB)] == [
+        bobs.run_id
+    ]
+    mine = store.list_for_tenant(TENANT, limit=100, acting_user_id=ALICE)
+    assert mine and all(r.acting_user_id == ALICE for r in mine)
+
+
 def test_list_by_status_spans_tenants_oldest_first(store: RunStore) -> None:
     old = make_run(created_at=T0)
     new = make_run(created_at=T0 + timedelta(hours=1))

@@ -42,6 +42,11 @@ _LIST = text(
     f"SELECT {_COLUMNS} FROM runs r WHERE r.tenant_id = CAST(:tenant_id AS uuid) "
     "ORDER BY r.created_at DESC, r.id LIMIT :limit"
 )
+_LIST_BY_STARTER = text(
+    f"SELECT {_COLUMNS} FROM runs r WHERE r.tenant_id = CAST(:tenant_id AS uuid) "
+    "AND r.acting_user_id = CAST(:acting_user_id AS uuid) "
+    "ORDER BY r.created_at DESC, r.id LIMIT :limit"
+)
 _LIST_BY_STATUS = text(
     f"SELECT {_COLUMNS} FROM runs r WHERE r.status = ANY(CAST(:statuses AS text[])) "
     "ORDER BY r.created_at, r.id LIMIT :limit"
@@ -135,9 +140,15 @@ class PostgresRunStore:
             raise RunNotFoundError(f"no run {run_id}")
         return _to_record(row)
 
-    def list_for_tenant(self, tenant_id: str, *, limit: int = 50) -> list[RunRecord]:
+    def list_for_tenant(
+        self, tenant_id: str, *, limit: int = 50, acting_user_id: str | None = None
+    ) -> list[RunRecord]:
+        params = {"tenant_id": tenant_id, "limit": limit}
+        query = _LIST
+        if acting_user_id is not None:
+            query, params["acting_user_id"] = _LIST_BY_STARTER, acting_user_id
         with connection_for(self._bind) as conn:
-            rows = conn.execute(_LIST, {"tenant_id": tenant_id, "limit": limit}).mappings().all()
+            rows = conn.execute(query, params).mappings().all()
         return [_to_record(row) for row in rows]
 
     def tenant_ids(self) -> list[str]:

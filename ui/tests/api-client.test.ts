@@ -112,3 +112,42 @@ test("undo refusal keeps its code for a human-readable explanation", async () =>
   await assert.rejects(client.requestUndo("r", "s"), (e: unknown) =>
     e instanceof ApiError && e.code === "already_undone");
 });
+
+// -- M32: the sign-in calls ------------------------------------------------------------
+
+import { createAuthClient } from "../lib/api-client.ts";
+
+test("providers are null in token mode (404) and a list in OIDC mode", async () => {
+  const tokenMode = createAuthClient({ baseUrl: "http://a", fetchImpl: fake(404, { error: {} }) });
+  assert.equal(await tokenMode.providers(), null);
+  const list = [{ name: "acme", display_name: "Acme" }];
+  const oidc = createAuthClient({ baseUrl: "http://a", fetchImpl: fake(200, list) });
+  assert.deepEqual(await oidc.providers(), list);
+});
+
+test("finishing a sign-in sends no token and the provider from the path", async () => {
+  const seen: { url?: string; init?: RequestInit } = {};
+  const client = createAuthClient({
+    baseUrl: "http://a",
+    fetchImpl: fake(200, { session_token: "gs_x", expires_at: "2026-12-03T13:00:00Z" }, seen),
+  });
+  await client.finish({ provider: "acme", code: "c", state: "s", iss: "https://i" });
+  assert.equal(seen.url, "http://a/v1/auth/oidc/finish");
+  assert.equal((seen.init?.headers as Record<string, string>).Authorization, undefined);
+  assert.deepEqual(JSON.parse(String(seen.init?.body)), {
+    provider: "acme",
+    code: "c",
+    state: "s",
+    iss: "https://i",
+  });
+});
+
+test("sign-out sends the token it ends and accepts token mode's 404", async () => {
+  const seen: { url?: string; init?: RequestInit } = {};
+  await createAuthClient({ baseUrl: "http://a", fetchImpl: fake(200, "", seen) }).signOut("gs_t");
+  assert.equal((seen.init?.headers as Record<string, string>).Authorization, "Bearer gs_t");
+  await createAuthClient({ baseUrl: "http://a", fetchImpl: fake(404, "") }).signOut("t");
+  await assert.rejects(
+    createAuthClient({ baseUrl: "http://a", fetchImpl: fake(500, "") }).signOut("t"),
+  );
+});

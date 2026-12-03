@@ -415,7 +415,10 @@ class ApiService:
 
     def list_runs(self, who: Identity, *, limit: int = 50) -> list[RunView]:
         limit = max(1, min(limit, self._limits.max_list))
-        return [self._run_view(r) for r in self._runs.list_for_tenant(who.tenant_id, limit=limit)]
+        # M32: a service lists only the runs it started, filtered in the store before the limit.
+        starter = who.user_id if who.is_service else None
+        runs = self._runs.list_for_tenant(who.tenant_id, limit=limit, acting_user_id=starter)
+        return [self._run_view(r) for r in runs]
 
     def cancel_run(self, who: Identity, run_id: str) -> RunView:
         run = self._own_run(who, run_id)
@@ -688,6 +691,9 @@ class ApiService:
         run = self._find_run(run_id)
         if run is None or run.tenant_id != who.tenant_id:
             raise NotFoundError("run not found")
+        if who.is_service and run.acting_user_id != who.user_id:
+            # M32 (D7): a service sees only runs it started; another's run doesn't exist for it.
+            raise NotFoundError("run not found")
         return run
 
     def _find_run(self, run_id: str) -> RunRecord | None:
@@ -706,6 +712,9 @@ class ApiService:
 
     @staticmethod
     def _require_owner_or_admin(who: Identity, run: RunRecord) -> None:
+        # M32 (D7): the kind comes first, so a service holding admin gets no override.
+        if who.is_service and run.acting_user_id != who.user_id:
+            raise ForbiddenError("a service can act only on runs it started")
         if run.acting_user_id != who.user_id and ADMIN_ROLE not in who.roles:
             raise ForbiddenError("only the person who started the run, or an admin, can do this")
 

@@ -24,8 +24,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     return new Response("API unreachable", { status: 502 });
   }
   if (!upstream.ok || !upstream.body) {
-    return new Response("upstream error", { status: upstream.status === 404 ? 404 : 502 });
+    // M32: a 401 (the session ended) passes through, so the page can send the person to sign in.
+    const status = upstream.status === 404 || upstream.status === 401 ? upstream.status : 502;
+    return new Response(status === 401 ? "unauthorized" : "upstream error", { status });
   }
+  // The API's final `event: end` (including `signed_out`) passes along unchanged in the body.
   return new Response(upstream.body, {
     headers: {
       "Content-Type": "text/event-stream",

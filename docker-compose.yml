@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${GAWE_DB_PASSWORD:?set GAWE_DB_PASSWORD in .env}
       POSTGRES_DB: ${GAWE_DB_NAME:-gawe}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"  # this machine only
     volumes:
       - gawe_pg:/var/lib/postgresql/data
     healthcheck:
@@ -14,6 +14,19 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # M32: a local OIDC provider for trying sign-in. Only with `--profile oidc` (`make oidc-dev`),
+  # so `docker compose up` alone is unchanged. The realm file holds public test fixtures, which
+  # work wherever the realm is imported: publishing on 127.0.0.1 only is what keeps them local
+  # (keycloak/README.md). No admin console account is made.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    profiles: ["oidc"]
+    command: ["start-dev", "--import-realm", "--http-port=8080", "--hostname=http://localhost:8080"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./keycloak/gawe-realm.json:/opt/keycloak/data/import/gawe-realm.json:ro
 
 volumes:
   gawe_pg:

@@ -581,7 +581,7 @@ your prompt.
 |---|---|---|
 | `alembic: command not found`, `uvicorn: command not found` or `No module named gawe` | the virtual environment isn't active, or you're in another folder | `cd` to the repository, `source .venv/bin/activate`, try again |
 | `Cannot connect to the Docker daemon` | Docker isn't running | start Docker Desktop, wait until it says it's running, try again |
-| `Bind for 0.0.0.0:5432 failed: port is already allocated` (from `make up`) | another Postgres has port 5432 | stop it (`make down` in another GAWE checkout, or your local Postgres), then `make down up` |
+| `Bind for 127.0.0.1:5432 failed: port is already allocated` (from `make up`) | another Postgres has port 5432 | stop it (`make down` in another GAWE checkout, or your local Postgres), then `make down up` |
 | `connection refused` on port 5432 (from `make migrate`, `make seed` or `make api`) | Postgres isn't up yet, or its container was left without its port by a failed start | wait a few seconds and retry; if it persists, `make down up` and retry |
 | `password authentication failed for user "gawe"` | `.env` was recreated after the database was made | put the old `GAWE_DB_PASSWORD` back, or [start completely fresh](#stop-and-reset) |
 | `make api` stops with `set GAWE_LLM_MODEL` or `... is not set` | a setting is missing from `.env` | fill it in (setup step 2) and run `make api` again |

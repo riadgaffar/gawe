@@ -1,0 +1,165 @@
+# Signing in with OIDC (M32)
+
+GAWE has two sign-in modes, one per deployment:
+
+- **Token mode** (`GAWE_AUTH=tokens`, the default): static tokens from a file. For development
+  and the demo only.
+- **OIDC mode** (`GAWE_AUTH=oidc`): people sign in through an OpenID Connect provider, and
+  scripts send the provider's client-credentials tokens. Use this for real people.
+
+The design is [m32-design.md](m32-design.md); the API side is in [api.md](api.md#authentication)
+and the threats in [threat-model.md](threat-model.md) (T12, T55–T59).
+
+## How it works
+
+1. The sign-in page lists the providers. A person picks one; the API stores a sign-in request
+   (ten minutes, bound to that provider) and sends the browser to the provider with PKCE.
+2. The provider sends the browser back to `/auth/callback/{provider}`. The UI checks its own
+   state cookie; the API uses the request once, checks `iss`, exchanges the code and checks the
+   ID token.
+3. The first time, GAWE links the provider's user to an **invite** by verified email. After that
+   it finds them by the provider's issuer and subject. Nobody signs in without an invite.
+4. The API returns a GAWE session (one hour, 30 minutes idle). Roles come from GAWE's database,
+   not from the provider.
+
+Sign-out ends the GAWE session only. On a shared computer, sign out at the provider too.
+
+## Trying it with Keycloak
+
+The repo has a Keycloak realm for local testing (`keycloak/gawe-realm.json`). Its passwords and
+client secrets are public test fixtures. They work wherever the realm is imported; what keeps
+them local is that `docker-compose.yml` publishes Keycloak on 127.0.0.1 only. Never import the
+realm into a shared or reachable Keycloak. See [keycloak/README.md](../keycloak/README.md).
+
+1. Start Postgres and migrate to head (`make up`, `make migrate`, `make seed`).
+2. Run:
+
+   ```bash
+   make oidc-dev
+   ```
+
+   It starts Keycloak on 127.0.0.1:8080 (`docker compose --profile oidc`). It writes to the
+   database your settings name (`GAWE_DATABASE_URL`, or `GAWE_DB_*`), whatever that is: it
+   prints the database and tenant and asks first, but doesn't check that the database is local.
+   Point it only at a development database. It then writes `.oidc-dev/providers.json`, invites
+   alice@dev.test (case_manager) and bob@dev.test (legal_reviewer), registers the two script
+   clients as services, and prints the lines to add to `.env`. It never edits `.env` and never
+   migrates. `make oidc-dev ARGS="--tenant NAME"` picks another tenant.
+3. Add the printed lines to `.env`, restart `make api` and `make ui-dev`, and open
+   http://localhost:3000. The sign-in page shows "Sign in with Keycloak (local test realm)".
+   The test people's passwords are in the realm file.
+4. Remove the lines to go back to token mode.
+
+`make test-oidc-live` runs the live tests against the container (Keycloak must be running).
+
+## Any other provider
+
+1. **At the provider**, create a confidential web application:
+   - authorization code flow, with PKCE (S256) if the provider asks;
+   - callback `https://<ui host>/auth/callback/<name>`, where `<name>` is the provider's name in
+     GAWE's file;
+   - scopes `openid email profile`;
+   - email shown in the ID token, and marked verified only when it is.
+2. **Put the client secret** in an environment variable for the API, for example
+   `GAWE_OIDC_ACME_SECRET`. Never in the provider file.
+3. **Write the provider file** and point `GAWE_OIDC_PROVIDERS` at it:
+
+   ```json
+   {"providers": [{
+     "name": "acme",
+     "display_name": "Acme sign-in",
+     "issuer": "https://login.acme.example/",
+     "client_id": "…",
+     "client_secret_env": "GAWE_OIDC_ACME_SECRET",
+     "redirect_uri": "https://gawe.acme.example/auth/callback/acme",
+     "tenant_id": "<GAWE tenant id>",
+     "machine_profile": null
+   }]}
+   ```
+
+   Optional keys: `trusted_audiences` (extra ID-token audiences, normally none),
+   `machine_profile` and `api_audience` (for scripts, below), and `token_auth`
+   (`client_secret_basic`, the default, or `client_secret_post`).
+
+   The issuer decides the tenant: one provider per tenant. At startup the API refuses unknown
+   keys, two providers sharing a name, issuer, callback or tenant, a callback whose last segment
+   isn't the name, an unset secret variable, and a discovery document whose issuer differs from
+   the configured one by even one character, that isn't https (plain http only to this machine),
+   or that lists PKCE methods without S256.
+4. **Set** `GAWE_AUTH=oidc` and `GAWE_STORE=postgres`, and optionally `GAWE_SESSION_SECONDS`
+   (default 3600) and `GAWE_SESSION_IDLE_SECONDS` (default 1800). Set the UI's
+   `GAWE_UI_SECURE_COOKIE=1` behind HTTPS.
+5. **Invite people** with the operator commands below.
+
+## Operator commands
+
+They use the database owner's login and ask before writing (`--yes` skips the question).
+
+```bash
+python -m gawe.admin invite --tenant acme --email ann@acme.example --role case_manager
+```
+
+| Command | What it does |
+|---|---|
+| `invite` | adds an invited person with roles; the first sign-in links them |
+| `link --issuer URL --subject ID` | links a person by subject instead of email (for providers whose emails can't be trusted) |
+| `disable` / `enable` | `disable` refuses their next request, ends their sessions and open streams within 6 seconds; `enable` restores them |
+| `roles --add R --remove R` | changes a person's roles |
+| `add-service --issuer URL --subject ID --client ID --name N --role R` | registers a script |
+| `sessions` | lists a person's open sessions |
+| `prune --days 30` | deletes old sign-in requests and ended sessions |
+| `check` | lists rows that break the identity rules |
+
+Invites and roles change only through these commands until M33.
+
+## Scripts
+
+A script gets an access token from the provider with the client-credentials grant and sends it
+as `Authorization: Bearer <token>`. GAWE accepts it when:
+
+- the provider has a machine-token profile (below) and `api_audience` is set;
+- the token passes that profile: signature, algorithm and key, exact issuer, the API audience,
+  `exp` in the future, `iat` not in the future;
+- its subject is registered with `add-service`, with the same client ID, and the service is
+  active.
+
+The registration is what tells a script from a person: a person's access token for the same API
+is refused. A token works until its `exp`. A service may only start, list, read, cancel and
+stream its **own** runs, and call `/v1/me` and `/v1/tools`; everything else is `403`, and
+another caller's run is `404`.
+
+To find a script's subject, decode one of its tokens (its `sub`). For Keycloak it is the service
+account's user ID, not the client ID.
+
+### Machine-token profiles
+
+| Profile | For | Checked in addition to the shared rules | Status |
+|---|---|---|---|
+| `keycloak` | Keycloak service accounts | header `typ` `JWT`; payload `typ` `Bearer`; `azp` is the client; `aud` contains the API audience (add an audience mapper to the script's client) | confirmed against Keycloak 26.8.2 |
+| `rfc9068` | providers issuing RFC 9068 access tokens | header `typ` `at+jwt`; `client_id` and `jti` present | built to the RFC; no provider tested |
+| `entra` | Entra ID v2 app-only tokens | `ver` `2.0`; `idtyp` `app` and no `scp`, so user tokens are refused; `azp` is the client | built to Microsoft's docs; not tested against a tenant |
+| `okta` | Okta **custom** authorization servers | issuer path `/oauth2/{id}` (the org server is refused); `cid` is the client | provisional: not yet checked against a real Okta token |
+| none | Google, and any provider without a profile | scripts can't use the provider | |
+
+Opaque access tokens and token introspection aren't supported.
+
+## Disabling someone
+
+Disable people **in GAWE** (`python -m gawe.admin disable`). That is the guarantee: their next
+request is refused and open streams end within 6 seconds.
+
+Disabling them only at the provider depends on the provider. Their GAWE session still works until
+it ends (at most an hour); after that GAWE sends them back through the provider, which may sign
+them in silently if its own session is still alive. The live test checked Keycloak 26.8.2
+(2026-12-03): with the person disabled in Keycloak while their Keycloak session was still open,
+Keycloak showed its login form and issued no code, so they could not sign in again. Other
+providers may differ; disable people in GAWE as well when it matters.
+
+## Limits
+
+- One provider per tenant; invites and roles by operator command only (until M33).
+- Sign-out ends the GAWE session, not the provider's.
+- Revoked streams may send events for up to 6 seconds, expired ones for about a second; the idle
+  limit can end a session up to a minute early.
+- Email matching uses Postgres `lower()`; GAWE trusts the provider's `email_verified`.
+- Not included: SAML, SCIM, refresh tokens, group-based roles, step-up MFA.
