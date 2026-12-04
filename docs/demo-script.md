@@ -183,9 +183,13 @@ Everything below is a `make` target.
    | Person | Roles | Does |
    |---|---|---|
    | alice | `case_manager`, `it_agent`, `billing_operator` | starts runs in every app |
-   | bob | `legal_reviewer`, `security_admin` | approves legal (contracts) and security (IT access) |
+   | bob | `legal_reviewer`, `security_admin` | approves legal (contracts) and security (IT access); decides settings changes |
    | fiona | `finance_approver` | approves finance (large deals, large replays) |
-   | root | `admin` | |
+   | root | `admin` | proposes settings changes on **Settings**, which bob decides as `security_admin` ([Changing settings](api.md#changing-settings-m30)) |
+
+   All four are in the database, but the Keycloak test realm ([oidc.md](oidc.md)) has accounts
+   for alice and bob only. Under Keycloak sign-in nobody can approve finance or propose settings;
+   switch back to token mode for those.
 
 4. `make ui-install`.
 5. Optional: `make smoke APP=contract_review` (or `APP=it_access`) tries the model on the sample
@@ -231,10 +235,9 @@ database.
 
 - **Runs** (alice): the **Start a run** form has a **Use a synthetic sample** dropdown, then
   **Objective**, **Profile**, **Ticket id** and **Document**. A sample fills those fields in. The
-  dropdown always lists all five samples (three contracts, two IT tickets), whatever app the API is
-  running: pick one for the running app, or the run is refused with `unknown profile`. Event replay
-  has no sample: type the objective and the profile `event_replay` yourself and leave the rest
-  empty. **Start run**. The run page updates live: each step, its policy outcome and the rules that
+  dropdown lists only the samples for the app the API is running: the three contracts under
+  contract review, the two IT tickets under IT access. Event replay has no sample, so there is no
+  dropdown: type the objective and the profile `event_replay` yourself and leave the rest empty. **Start run**. The run page updates live: each step, its policy outcome and the rules that
   matched.
 - **Approvals** (bob, fiona): the exact arguments, typed fields first and model-written text
   collapsed, a list of records (a replay batch) as a table, any earlier actions a rule counted, and
