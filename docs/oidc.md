@@ -31,24 +31,80 @@ client secrets are public test fixtures. They work wherever the realm is importe
 them local is that `docker-compose.yml` publishes Keycloak on 127.0.0.1 only. Never import the
 realm into a shared or reachable Keycloak. See [keycloak/README.md](../keycloak/README.md).
 
-1. Start Postgres and migrate to head (`make up`, `make migrate`, `make seed`).
-2. Run:
+Run these in the repo's folder, with its virtual environment active.
 
-   ```bash
-   make oidc-dev
-   ```
+**1. Database.** Start Postgres, bring it to the latest migration, add the dev people, and set the
+password of the limited role the API connects as:
 
-   It starts Keycloak on 127.0.0.1:8080 (`docker compose --profile oidc`). It writes to the
-   database your settings name (`GAWE_DATABASE_URL`, or `GAWE_DB_*`), whatever that is: it
-   prints the database and tenant and asks first, but doesn't check that the database is local.
-   Point it only at a development database. It then writes `.oidc-dev/providers.json`, invites
-   alice@dev.test (case_manager) and bob@dev.test (legal_reviewer), registers the two script
-   clients as services, and prints the lines to add to `.env`. It never edits `.env` and never
-   migrates. `make oidc-dev ARGS="--tenant NAME"` picks another tenant.
-3. Add the printed lines to `.env`, restart `make api` and `make ui-dev`, and open
-   http://localhost:3000. The sign-in page shows "Sign in with Keycloak (local test realm)".
-   The test people's passwords are in the realm file.
-4. Remove the lines to go back to token mode.
+```bash
+make up
+```
+
+```bash
+make migrate
+```
+
+```bash
+make seed
+```
+
+```bash
+make app-role
+```
+
+Skip `make app-role` and `make api` fails with `password authentication failed for user
+"gawe_app"`. Run it again after recreating the database.
+
+**2. Keycloak, invites and scripts.**
+
+```bash
+make oidc-dev
+```
+
+It starts Keycloak on 127.0.0.1:8080, then shows the database and tenant it is about to change and
+asks `[y/N]`. Check that it names your development database, then answer `y`. It:
+- writes `.oidc-dev/providers.json`;
+- invites alice@dev.test (case manager) and bob@dev.test (legal reviewer);
+- registers the two script clients as services;
+- prints three lines for `.env`, ending with the UI client's secret.
+
+It uses whatever database `GAWE_DATABASE_URL` or `GAWE_DB_*` names and doesn't check that it is
+local, so never point it at a shared one. It never edits `.env` and never migrates. Running it
+again is safe. `make oidc-dev ARGS="--tenant NAME"` picks another tenant.
+
+**3. Switch the API to OIDC.** Paste the three printed lines (`GAWE_AUTH=oidc`,
+`GAWE_OIDC_PROVIDERS=…`, `GAWE_OIDC_KEYCLOAK_SECRET=…`) at the end of `.env`.
+
+**4. Start the API and the UI**, each in its own terminal, and stop any copy already running first:
+
+```bash
+make api
+```
+
+```bash
+make ui-dev
+```
+
+The API needs a model to start: with a Claude model in `GAWE_LLM_MODEL`, install its SDK once
+(`pip install -e ".[llm]"`) and set `ANTHROPIC_API_KEY`. Signing in calls no model; starting a
+run calls Claude and is billed.
+
+**5. Sign in.** Open http://localhost:3000 and choose "Sign in with Keycloak (local test realm)".
+Sign in as `alice` or `bob`. Their passwords are test fixtures in the realm file; this prints
+them:
+
+```bash
+python3 -c 'import json; r=json.load(open("keycloak/gawe-realm.json")); [print(u["username"], c["value"]) for u in r["users"] if not u.get("serviceAccountClientId") for c in u.get("credentials", [])]'
+```
+
+**Back to token mode:** remove the three lines from `.env` and restart `make api` and
+`make ui-dev`. `docker compose --profile oidc stop keycloak` stops Keycloak. `make down` stops and
+removes both Postgres and Keycloak, keeping their data.
+
+**If `make api` can't reach the database:** Postgres listens on 127.0.0.1 only. If your `.env`
+sets `GAWE_DB_HOST=localhost`, the error starts with a failed IPv6 attempt (`::1 … Connection
+refused`); read on to the line for `127.0.0.1`, or set `GAWE_DB_HOST=127.0.0.1`. Two checkouts
+can't both use port 5432: give one `GAWE_DB_PORT=5433` in its `.env` and run `make down up` there.
 
 `make test-oidc-live` runs the live tests against the container (Keycloak must be running).
 

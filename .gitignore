@@ -11,6 +11,8 @@ dist/
 *.egg-info/
 node_modules/
 .next/
+# Next.js rewrites it on every build or dev start (paths differ between the two).
+ui/next-env.d.ts
 .dev-tokens.json
 .demo-data/
 .anchors/

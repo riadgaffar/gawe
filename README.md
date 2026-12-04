@@ -133,7 +133,7 @@ Design: [docs/architecture.md](docs/architecture.md). Every attack and the test 
 ## Quick start
 
 Needs Python 3.12 or newer. `make check` needs nothing else; the steps after it also need
-Docker (Postgres runs in a container on 127.0.0.1:5432, so stop any local Postgres first or change the
+Docker (Postgres runs in a container on 127.0.0.1:5432, or `GAWE_DB_PORT` from `.env`, so stop any local Postgres first or change the
 port in `docker-compose.yml`) and, for the UI, Node 22.6 or newer.
 
 ```bash

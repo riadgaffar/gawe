@@ -31,7 +31,9 @@ def _url(username: str, password: str) -> URL:
         DRIVER,
         username=username,
         password=password,
-        host=os.environ.get("GAWE_DB_HOST", "localhost"),
+        # 127.0.0.1, not localhost: Postgres is published on IPv4 loopback only, and "localhost"
+        # makes the driver try ::1 first and report that failure before the real one.
+        host=os.environ.get("GAWE_DB_HOST", "127.0.0.1"),
         port=port,
         database=os.environ.get("GAWE_DB_NAME", "gawe"),
     )

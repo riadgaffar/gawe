@@ -6,7 +6,9 @@ services:
       POSTGRES_PASSWORD: ${GAWE_DB_PASSWORD:?set GAWE_DB_PASSWORD in .env}
       POSTGRES_DB: ${GAWE_DB_NAME:-gawe}
     ports:
-      - "127.0.0.1:5432:5432"  # this machine only
+      # This machine only. GAWE_DB_PORT (from .env, default 5432) is also the port GAWE connects
+      # to, so two checkouts can run side by side on different ports.
+      - "127.0.0.1:${GAWE_DB_PORT:-5432}:5432"
     volumes:
       - gawe_pg:/var/lib/postgresql/data
     healthcheck:
