@@ -72,6 +72,12 @@ It uses whatever database `GAWE_DATABASE_URL` or `GAWE_DB_*` names and doesn't c
 local, so never point it at a shared one. It never edits `.env` and never migrates. Running it
 again is safe. `make oidc-dev ARGS="--tenant NAME"` picks another tenant.
 
+The realm gives alice, bob and the scripts fixed IDs, so recreating the Keycloak container keeps
+their links working. A database linked under a realm from before the IDs were fixed refuses
+them with "That account can't sign in to GAWE". There is no unlink command yet, so start from a
+fresh development database: `docker compose --profile oidc down -v` deletes all of its data, then
+redo step 1.
+
 **3. Switch the API to OIDC.** Paste the three printed lines (`GAWE_AUTH=oidc`,
 `GAWE_OIDC_PROVIDERS=…`, `GAWE_OIDC_KEYCLOAK_SECRET=…`) at the end of `.env`.
 

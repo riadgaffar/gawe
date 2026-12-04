@@ -117,6 +117,7 @@
   ],
   "users": [
     {
+      "id": "e1cb38be-8a9a-4bbe-b235-06c8b8c64f80",
       "username": "alice",
       "enabled": true,
       "email": "alice@dev.test",
@@ -132,6 +133,7 @@
       ]
     },
     {
+      "id": "b5df8eb7-97f3-41c2-9071-5fb26f9100aa",
       "username": "bob",
       "enabled": true,
       "email": "bob@dev.test",
@@ -147,6 +149,7 @@
       ]
     },
     {
+      "id": "559acd99-1718-4f6b-81fe-8ef44eca86a8",
       "username": "service-account-gawe-live-admin",
       "enabled": true,
       "serviceAccountClientId": "gawe-live-admin",
@@ -156,6 +159,18 @@
           "view-users"
         ]
       }
+    },
+    {
+      "id": "7daa08b6-bff6-497f-8522-e484d219cd15",
+      "username": "service-account-gawe-script-a",
+      "enabled": true,
+      "serviceAccountClientId": "gawe-script-a"
+    },
+    {
+      "id": "3d2f6922-f3c2-4a79-9e76-297cfa1fa463",
+      "username": "service-account-gawe-script-b",
+      "enabled": true,
+      "serviceAccountClientId": "gawe-script-b"
     }
   ]
 }

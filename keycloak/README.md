@@ -27,6 +27,12 @@ verify against another.
   it to disable a person in Keycloak. It asks for the optional `kc-admin-api` scope,
   which Keycloak 26.8's admin API needs. That scope adds the admin API's audience to the token.
 
+**Fixed IDs.** Each person and service account has an `id` in the file, so it keeps the same
+ID, and so the same token `sub`, every time the container is recreated and the realm imported
+again. GAWE knows people and scripts by issuer and subject once linked, and refuses a second
+subject for someone already linked. Without fixed IDs, a recreated Keycloak gave everyone new
+ones and locked them out. Don't remove the IDs, and give any new user or service account one.
+
 The UI client's access tokens also carry `gawe-api`. That lets the live tests show that a
 person's access token is refused because it isn't a registered service, not because of its
 audience.
