@@ -3,15 +3,15 @@ import { useActionState, useEffect, useState } from "react";
 import { startRun, type ActionState } from "@/app/actions";
 import { Notice } from "@/components/Notice";
 import { SubmitButton } from "@/components/SubmitButton";
+import { type Sample, servedSamples, startingProfile } from "@/lib/samples";
 
-// A sample with a `ticket` is read from the mock ticket system by id, not uploaded.
-type Sample = { file: string; profile: string; objective: string; title: string; ticket?: string };
-
-export function StartRunForm() {
+/** `profiles`: what the API serves (`GET /v1/profiles`), or null if it didn't say. Samples for
+ * any other profile are hidden, since the API would refuse them as an unknown profile. */
+export function StartRunForm({ profiles }: { profiles: string[] | null }) {
   const [state, action] = useActionState<ActionState, FormData>(startRun, null);
   const [samples, setSamples] = useState<Sample[]>([]);
   const [objective, setObjective] = useState("");
-  const [profile, setProfile] = useState("contract_review");
+  const [profile, setProfile] = useState(() => startingProfile(profiles));
   const [docText, setDocText] = useState("");
   const [ticketId, setTicketId] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -19,9 +19,9 @@ export function StartRunForm() {
   useEffect(() => {
     fetch("/samples/index.json")
       .then((r) => (r.ok ? r.json() : []))
-      .then((list: Sample[]) => setSamples(list))
+      .then((list: Sample[]) => setSamples(servedSamples(list, profiles)))
       .catch(() => setSamples([]));
-  }, []);
+  }, [profiles]);
 
   async function pick(file: string) {
     const sample = samples.find((s) => s.file === file);

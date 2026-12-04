@@ -73,6 +73,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/demo` | anyone, demo mode only | the packaged demo's companies, people and scenes; `404` unless the API runs the scripted demo model. See [The scripted demo model](#the-scripted-demo-model-m29) |
 | `GET /v1/me` | any user, *service* | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token) |
 | `GET /v1/tools` | any user, *service* | registered tools with input schemas |
+| `GET /v1/profiles` | any user | the profiles a run may be started with here, sorted; the UI offers only samples for these |
 | `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
 | `POST /v1/settings/proposals` | `admin` | propose new settings: starts a settings run a `security_admin` decides |
 | `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |

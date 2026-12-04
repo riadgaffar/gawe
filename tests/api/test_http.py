@@ -114,6 +114,12 @@ def test_start_and_read_a_run() -> None:
     assert c.http.get("/v1/tools", headers=c.h("alice")).json()
 
 
+def test_profiles_lists_what_a_run_may_be_started_with() -> None:
+    c = Client(INTERNAL_PLAN)
+    assert c.http.get("/v1/profiles").status_code == 401
+    assert c.http.get("/v1/profiles", headers=c.h("alice")).json() == ["contract_review"]
+
+
 def test_validation_errors_do_not_echo_input() -> None:
     c = Client(INTERNAL_PLAN)
     secret = "TOP-SECRET-CONTRACT-TEXT"

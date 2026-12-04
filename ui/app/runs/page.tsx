@@ -10,10 +10,12 @@ export const dynamic = "force-dynamic";
 export default async function RunsPage() {
   const { client, me } = await requireSession();
   const runs = await client.listRuns();
+  // An API from before /v1/profiles answers 404: offer every sample, as before.
+  const profiles = await client.profiles().catch(() => null);
   return (
     <Shell me={me}>
       <h1>Runs</h1>
-      <StartRunForm />
+      <StartRunForm profiles={profiles} />
       <h2>Recent runs</h2>
       {runs.length === 0 ? (
         <p className="muted">No runs yet.</p>

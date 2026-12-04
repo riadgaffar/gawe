@@ -51,6 +51,7 @@ PUBLIC = {
 # Routes for people only. With SERVICE_ROUTES and PUBLIC this must name every route, so a new
 # route fails `test_every_route_is_classified` until someone decides who may call it.
 PEOPLE_ONLY = {
+    ("GET", "/v1/profiles"),
     ("GET", "/v1/runs/{run_id}/verification"),
     ("GET", "/v1/runs/{run_id}/steps/{step_id}/trace"),
     ("GET", "/v1/runs/{run_id}/steps/{step_id}/undo"),

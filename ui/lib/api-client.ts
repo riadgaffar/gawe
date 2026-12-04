@@ -63,6 +63,7 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
   const enc = encodeURIComponent;
   return {
     me: () => call<MeView>("GET", "/v1/me"),
+    profiles: () => call<string[]>("GET", "/v1/profiles"),
     listRuns: (limit = 50) => call<RunView[]>("GET", `/v1/runs?limit=${limit}`),
     getRun: (id: string) => call<RunView>("GET", `/v1/runs/${enc(id)}`),
     undoView: (runId: string, stepId: string) =>

@@ -200,6 +200,10 @@ class ApiService:
             for m in sorted(self._registry.list(), key=lambda m: m.name)
         ]
 
+    def list_profiles(self, who: Identity) -> list[str]:
+        """The profiles a run may be started with here, so the UI offers only those."""
+        return sorted(self._profiles - {"undo", "settings"})
+
     # -- runs -----------------------------------------------------------------------------
 
     def start_run(

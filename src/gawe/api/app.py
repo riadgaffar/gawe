@@ -325,6 +325,10 @@ def create_app(
     def tools(who: Identity = Depends(identity)) -> list[ToolView]:
         return service.list_tools(who)
 
+    @app.get("/v1/profiles")
+    def profiles(who: Identity = Depends(identity)) -> list[str]:
+        return service.list_profiles(who)
+
     @app.post("/v1/runs", status_code=201)
     def start_run(body: StartRunBody, who: Identity = Depends(identity)) -> RunView:
         return service.start_run(

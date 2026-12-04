@@ -25,6 +25,7 @@ ROUTES = {
     ("GET", "/v1/demo"),  # M29: reads the demo's people and scenes; not found outside demo mode
     ("GET", "/v1/me"),
     ("GET", "/v1/tools"),
+    ("GET", "/v1/profiles"),  # the profiles runs may be started with
     ("POST", "/v1/runs"),  # starts a run
     ("GET", "/v1/runs"),
     ("GET", "/v1/runs/{run_id}"),
