@@ -216,9 +216,18 @@ def refused(r: Any) -> bool:
 
 
 def test_providers_are_listed_without_signing_in(env: Env) -> None:
+    # Each with the provider's own sign-out page, for the page shown after GAWE's sign-out.
     assert env.http.get("/v1/auth/providers").json() == [
-        {"name": "acme", "display_name": "Acme sign-in"},
-        {"name": "other", "display_name": "Other"},
+        {
+            "name": "acme",
+            "display_name": "Acme sign-in",
+            "signout_url": f"{ISSUER}/logout?client_id={CLIENT_ID}",
+        },
+        {
+            "name": "other",
+            "display_name": "Other",
+            "signout_url": f"{OTHER_ISSUER}/logout?client_id=other-ui",
+        },
     ]
     assert env.http.post("/v1/auth/oidc/start", json={"provider": "nope"}).status_code == 404
 

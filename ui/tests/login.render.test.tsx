@@ -5,7 +5,8 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { ApiError } from "../lib/api-client";
 
 // A plain function, not a spy: the page catches the unreachable case, and a spy would report it.
-type Answer = () => Promise<{ name: string; display_name: string }[] | null>;
+type Listed = { name: string; display_name: string; signout_url?: string | null };
+type Answer = () => Promise<Listed[] | null>;
 let answer: Answer = async () => null;
 vi.mock("@/lib/session", () => ({ authClient: () => ({ providers: () => answer() }) }));
 vi.mock("@/lib/demo", () => ({ demoGate: async () => null }));
@@ -17,7 +18,7 @@ async function page(params: Record<string, string> = {}) {
   render(await LoginPage({ searchParams: Promise.resolve(params) }));
 }
 
-function answers(list: { name: string; display_name: string }[] | null) {
+function answers(list: Listed[] | null) {
   answer = async () => list;
 }
 
@@ -44,10 +45,30 @@ test("OIDC mode shows one button per provider and no token box", async () => {
   expect(screen.queryByLabelText("Token")).not.toBeInTheDocument();
 });
 
-test("after sign-out the page says the provider session may remain", async () => {
+test("after sign-out the page names the provider and links to its own sign-out", async () => {
+  answers([
+    { name: "acme", display_name: "Acme", signout_url: "https://idp.example.test/logout?client_id=ui" },
+  ]);
+  await page({ signed_out: "1" });
+  expect(screen.getByText("You are signed out of GAWE.")).toBeVisible();
+  expect(screen.getByText(/may still be signed in to/)).toHaveTextContent("Acme");
+  const link = screen.getByRole("link", { name: "Sign out of Acme" });
+  expect(link).toHaveAttribute("href", "https://idp.example.test/logout?client_id=ui");
+  // The sign-in buttons are still there for signing in again.
+  expect(screen.getByRole("button", { name: "Sign in with Acme" })).toBeInTheDocument();
+});
+
+test("a provider without a sign-out page is named, with no link", async () => {
   answers([{ name: "acme", display_name: "Acme" }]);
   await page({ signed_out: "1" });
-  expect(screen.getByText(/still be signed in at your provider/)).toBeVisible();
+  expect(screen.getByText(/use Acme's own sign-out/)).toBeVisible();
+  expect(screen.queryByRole("link", { name: /Sign out of/ })).not.toBeInTheDocument();
+});
+
+test("the provider note shows only after sign-out", async () => {
+  answers([{ name: "acme", display_name: "Acme", signout_url: "https://idp.example.test/logout" }]);
+  await page();
+  expect(screen.queryByText(/may still be signed in to/)).not.toBeInTheDocument();
 });
 
 test("an ended session and a refused sign-in are explained", async () => {

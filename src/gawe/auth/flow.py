@@ -100,9 +100,25 @@ class SignInFlow:
         self._sessions = sessions
         self._client = client
 
-    def provider_names(self) -> list[tuple[str, str]]:
-        """(name, display name) for each provider, for the sign-in page."""
-        return [(p.config.name, p.config.display_name) for p in self._providers.values()]
+    def provider_views(self) -> list[dict[str, str | None]]:
+        """Each provider for the sign-in page: its name, display name, and where a person signs
+        out at the provider (None if it publishes no sign-out address). GAWE's own sign-out
+        ends only the GAWE session (D8); the page offers this link for the provider's."""
+        views: list[dict[str, str | None]] = []
+        for p in self._providers.values():
+            endpoint = p.metadata.end_session_endpoint
+            signout = None
+            if endpoint is not None:
+                joiner = "&" if "?" in endpoint else "?"
+                signout = f"{endpoint}{joiner}{urlencode({'client_id': p.config.client_id})}"
+            views.append(
+                {
+                    "name": p.config.name,
+                    "display_name": p.config.display_name,
+                    "signout_url": signout,
+                }
+            )
+        return views
 
     def start(self, name: str) -> StartedSignIn:
         provider = self._providers.get(name)

@@ -94,6 +94,7 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
 
 /** M32: the sign-in calls, which need no token (signOut sends the one it ends). */
 export type SignInStart = { authorization_url: string; state: string; expires_at: string };
+export type ProviderView = { name: string; display_name: string; signout_url?: string | null };
 export type SignInFinish = { session_token: string; expires_at: string };
 
 export function createAuthClient(options: { baseUrl: string; fetchImpl?: FetchLike }) {
@@ -124,11 +125,11 @@ export function createAuthClient(options: { baseUrl: string; fetchImpl?: FetchLi
 
   return {
     /** The providers to sign in with, or null when the API runs in token mode (404). */
-    providers: async (): Promise<{ name: string; display_name: string }[] | null> => {
+    providers: async (): Promise<ProviderView[] | null> => {
       const response = await send("GET", "/v1/auth/providers");
       if (response.status === 404) return null;
       if (!response.ok) throw await toError(response);
-      return (await response.json()) as { name: string; display_name: string }[];
+      return (await response.json()) as ProviderView[];
     },
     start: (provider: string) => json<SignInStart>("POST", "/v1/auth/oidc/start", { provider }),
     finish: (input: { provider: string; code: string; state: string; iss?: string }) =>

@@ -19,6 +19,21 @@ def test_metadata_is_read_and_checked() -> None:
     assert meta.issuer == issuer.issuer
     assert meta.id_token_algorithms == ("RS256", "PS256", "ES256")  # HS256 dropped
     assert meta.iss_in_response is True
+    assert meta.end_session_endpoint == f"{issuer.issuer}/logout"
+
+
+@pytest.mark.parametrize(
+    "value", [None, "http://idp.example.test/logout", "javascript:alert(1)", "", 7]
+)
+def test_a_missing_or_unsafe_sign_out_address_is_dropped_not_refused(value: object) -> None:
+    # Sign-in doesn't depend on it, so the provider still loads; the page just offers no link.
+    issuer = TestIssuer()
+    document = issuer.discovery()
+    if value is None:
+        del document["end_session_endpoint"]
+    else:
+        document["end_session_endpoint"] = value
+    assert parse_metadata(document, issuer.issuer).end_session_endpoint is None
 
 
 def test_an_issuer_differing_by_a_slash_is_refused() -> None:

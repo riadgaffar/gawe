@@ -278,8 +278,8 @@ def create_app(
         return demo
 
     @app.get("/v1/auth/providers")
-    def auth_providers() -> list[dict[str, str]]:
-        return [{"name": n, "display_name": d} for n, d in oidc().provider_names()]
+    def auth_providers() -> list[dict[str, str | None]]:
+        return oidc().provider_views()
 
     @app.post("/v1/auth/oidc/start")
     def oidc_start(body: SignInStartBody) -> dict[str, str]:

@@ -12,7 +12,9 @@ const STATE = /^[A-Za-z0-9_-]{16,512}$/;
 const MAX_CODE = 4096;
 const MAX_ISS = 2048;
 
-export type Provider = { name: string; display_name: string };
+/** A provider as `GET /v1/auth/providers` lists it. `signout_url` is the provider's own
+ * sign-out page, or null when it publishes none. */
+export type Provider = { name: string; display_name: string; signout_url?: string | null };
 
 export function isProviderName(value: string): boolean {
   return PROVIDER.test(value);
@@ -79,12 +81,7 @@ export function sessionMaxAge(expiresAt: string, now: Date = new Date()): number
 
 /** What the sign-in page says after a redirect back to it. Never a value from the provider. */
 export function loginNotice(params: { error?: string; signed_out?: string }): string | null {
-  if (params.signed_out) {
-    return (
-      "You are signed out of GAWE. You may still be signed in at your provider; " +
-      "sign out there too on a shared computer."
-    );
-  }
+  if (params.signed_out) return "You are signed out of GAWE.";
   switch (params.error) {
     case undefined:
       return null;
@@ -100,6 +97,25 @@ export function loginNotice(params: { error?: string; signed_out?: string }): st
       return "Cannot reach the GAWE API. Try again shortly.";
     default:
       return "The sign-in couldn't be completed. Try again.";
+  }
+}
+
+/** After GAWE's sign-out: each provider, and a link to its own sign-out page if it has one.
+ * GAWE's sign-out ends only GAWE's session (design D8); the provider's stays open in this browser,
+ * so signing in again may not ask for a password. Only an http(s) address becomes a link. */
+export function providerSignOuts(
+  providers: Provider[],
+): { name: string; display_name: string; href: string | null }[] {
+  return providers.map((p) => ({ name: p.name, display_name: p.display_name, href: webAddress(p.signout_url) }));
+}
+
+function webAddress(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+  } catch {
+    return null;
   }
 }
 

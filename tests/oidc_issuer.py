@@ -77,6 +77,7 @@ class TestIssuer:
             "authorization_endpoint": f"{self.issuer}/auth",
             "token_endpoint": f"{self.issuer}/token",
             "jwks_uri": f"{self.issuer}/certs",
+            "end_session_endpoint": f"{self.issuer}/logout",
             "response_types_supported": ["code"],
             "id_token_signing_alg_values_supported": ["RS256", "PS256", "ES256", "HS256"],
             "code_challenge_methods_supported": ["plain", "S256"],

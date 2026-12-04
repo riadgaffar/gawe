@@ -4,6 +4,7 @@ import {
   checkCallback,
   endedSignedOut,
   loginNotice,
+  providerSignOuts,
   sameText,
   sessionMaxAge,
   signInCookie,
@@ -90,11 +91,31 @@ test("the session cookie lasts until the session ends, never longer", () => {
 });
 
 test("the sign-in page's notices are fixed text", () => {
-  assert.match(loginNotice({ signed_out: "1" }) ?? "", /still be signed in at your provider/);
+  assert.equal(loginNotice({ signed_out: "1" }), "You are signed out of GAWE.");
   assert.match(loginNotice({ error: "signed_out" }) ?? "", /session ended/);
   assert.equal(loginNotice({}), null);
   const odd = loginNotice({ error: "<script>alert(1)</script>" }) ?? "";
   assert.ok(!odd.includes("script"));
+});
+
+test("after sign-out each provider is named, with a link only to an http(s) sign-out page", () => {
+  const notes = providerSignOuts([
+    { name: "keycloak", display_name: "Keycloak", signout_url: "http://localhost:8080/logout?client_id=gawe-ui" },
+    { name: "none", display_name: "No link", signout_url: null },
+    { name: "old", display_name: "Older API" },
+    { name: "bad", display_name: "Bad", signout_url: "javascript:alert(1)" },
+    { name: "junk", display_name: "Junk", signout_url: "not a url" },
+  ]);
+  assert.deepEqual(
+    notes.map((n) => [n.display_name, n.href]),
+    [
+      ["Keycloak", "http://localhost:8080/logout?client_id=gawe-ui"],
+      ["No link", null],
+      ["Older API", null],
+      ["Bad", null],
+      ["Junk", null],
+    ],
+  );
 });
 
 test("a stream's end says signed_out only with that status", () => {

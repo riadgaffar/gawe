@@ -3,6 +3,7 @@ import { loginNotice, type Provider } from "@/lib/oidc-view";
 import { authClient } from "@/lib/session";
 import { LoginForm } from "./LoginForm";
 import { ProviderSignIn } from "./ProviderSignIn";
+import { ProviderSignOut } from "./ProviderSignOut";
 
 export const dynamic = "force-dynamic";
 
@@ -30,6 +31,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
     <main className="narrow">
       <h1>GAWE</h1>
       {notice && <p className="notice">{notice}</p>}
+      {providers && first(params.signed_out) && <ProviderSignOut providers={providers} />}
       {providers ? (
         <ProviderSignIn providers={providers} />
       ) : (

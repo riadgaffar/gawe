@@ -29,6 +29,9 @@ class ProviderMetadata:
     id_token_algorithms: tuple[str, ...]
     # RFC 9207: the provider puts `iss` in its authorization responses.
     iss_in_response: bool
+    # OpenID Connect RP-Initiated Logout: where a person signs out at the provider. Only shown
+    # to people as a link after they sign out of GAWE; GAWE never calls it.
+    end_session_endpoint: str | None = None
 
 
 def check_url(url: object, what: str) -> str:
@@ -74,7 +77,19 @@ def parse_metadata(document: Mapping[str, Any], expected_issuer: str) -> Provide
         jwks_uri=check_url(document.get("jwks_uri"), "the key set address"),
         id_token_algorithms=algorithms,
         iss_in_response=document.get("authorization_response_iss_parameter_supported") is True,
+        end_session_endpoint=_optional_url(document.get("end_session_endpoint")),
     )
+
+
+def _optional_url(url: object) -> str | None:
+    """An address the provider may leave out. One that isn't https (or http to this machine) is
+    dropped rather than refused: sign-in doesn't depend on it."""
+    if url is None:
+        return None
+    try:
+        return check_url(url, "the sign-out endpoint")
+    except ProviderError:
+        return None
 
 
 def fetch_metadata(client: httpx.Client, issuer: str) -> ProviderMetadata:

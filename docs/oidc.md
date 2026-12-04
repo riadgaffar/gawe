@@ -22,7 +22,7 @@ and the threats in [threat-model.md](threat-model.md) (T12, T55–T59).
 4. The API returns a GAWE session (one hour, 30 minutes idle). Roles come from GAWE's database,
    not from the provider.
 
-Sign-out ends the GAWE session only. On a shared computer, sign out at the provider too.
+Signing out of GAWE leaves the provider's own session open; see [Signing out](#signing-out).
 
 ## Trying it with Keycloak
 
@@ -96,6 +96,10 @@ them:
 ```bash
 python3 -c 'import json; r=json.load(open("keycloak/gawe-realm.json")); [print(u["username"], c["value"]) for u in r["users"] if not u.get("serviceAccountClientId") for c in u.get("credentials", [])]'
 ```
+
+**To switch from Alice to Bob**, sign out of GAWE, then use the **Sign out of Keycloak** link on
+the page that follows, then sign in as `bob`. Without the second step, Keycloak signs you
+straight back in as Alice; [Signing out](#signing-out) says why.
 
 **Back to token mode:** remove the three lines from `.env` and restart `make api` and
 `make ui-dev`. `docker compose --profile oidc stop keycloak` stops Keycloak. `make down` stops and
@@ -199,6 +203,23 @@ account's user ID, not the client ID.
 
 Opaque access tokens and token introspection aren't supported.
 
+## Signing out
+
+Signing in opens two sessions in the browser: one at the provider (Keycloak here; at a company,
+the Okta or Entra sign-in that also covers email and other apps) and GAWE's own. **Sign out** in
+GAWE ends GAWE's session only. It doesn't end the provider's, because that would sign the person
+out of every other app that uses it (design D8).
+
+So after signing out of GAWE, the provider still remembers the person in that browser, and the
+next "Sign in with …" may go straight through without asking for a password. The page shown after
+signing out says this and names the provider. If the provider publishes a sign-out page (the
+`end_session_endpoint` in its discovery document; Keycloak, Okta and Entra all do), the page links
+to it as **Sign out of …**. That page belongs to the provider, which may ask to confirm.
+
+Use the link:
+- on a shared computer, so the next person can't sign in as you;
+- to sign in as someone else in the same browser, as when switching between test people.
+
 ## Disabling someone
 
 Disable people **in GAWE** (`python -m gawe.admin disable`). That is the guarantee: their next
@@ -214,7 +235,8 @@ providers may differ; disable people in GAWE as well when it matters.
 ## Limits
 
 - One provider per tenant; invites and roles by operator command only (until M33).
-- Sign-out ends the GAWE session, not the provider's.
+- Sign-out ends the GAWE session, not the provider's; the page links to the provider's sign-out
+  when it publishes one.
 - Revoked streams may send events for up to 6 seconds, expired ones for about a second; the idle
   limit can end a session up to a minute early.
 - Email matching uses Postgres `lower()`; GAWE trusts the provider's `email_verified`.
