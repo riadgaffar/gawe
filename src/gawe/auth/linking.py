@@ -9,12 +9,19 @@
    once as an ordinary sign-in; on the user (another subject claimed the invite) it refuses;
 4. open the session.
 
-**An ordinary sign-in** finds the link by (issuer, subject), locks the person `FOR SHARE`
-requiring status active, and opens the session in the same transaction.
+**An ordinary sign-in** finds the link by (issuer, subject), locks the person
+`FOR NO KEY UPDATE` requiring status active, stores the name from the ID token if it has a
+usable one that differs (M36), and opens the session, all in the same transaction.
 
-Disabling takes the same row lock, so it and a sign-in run one after the other: if it commits
-first, the waiting sign-in re-reads the row (Postgres re-checks the condition on the newest row
-after a lock wait) and stops; if the sign-in commits first, disabling revokes the new session.
+The lock is `FOR NO KEY UPDATE`, not `FOR SHARE` (M36 D3): two sign-ins of one person would both
+hold a share lock and then both try to write the name, and Postgres would end one as a deadlock.
+Now they run one after the other. The session row's foreign key check takes `FOR KEY SHARE`,
+which doesn't conflict.
+
+Disabling locks the row `FOR UPDATE`, which conflicts with this lock, so it and a sign-in run one
+after the other: if it commits first, the waiting sign-in re-reads the row (Postgres re-checks
+the condition on the newest row after a lock wait) and stops; if the sign-in commits first,
+disabling revokes the new session.
 """
 
 from dataclasses import dataclass
@@ -74,25 +81,43 @@ def _linked_user(conn: Connection, issuer: str, subject: str) -> Any:
 
 
 def _ordinary(
-    conn: Connection, sessions: SessionStore, tenant_id: str, user_id: str, *, linked_now: bool
+    conn: Connection,
+    sessions: SessionStore,
+    tenant_id: str,
+    user_id: str,
+    name: str | None,
+    *,
+    linked_now: bool,
 ) -> SignedIn:
     active = conn.execute(
         text(
             "SELECT 1 FROM users WHERE tenant_id = CAST(:tenant AS uuid) "
-            "AND id = CAST(:user AS uuid) AND kind = 'person' AND status = 'active' FOR SHARE"
+            "AND id = CAST(:user AS uuid) AND kind = 'person' AND status = 'active' "
+            "FOR NO KEY UPDATE"
         ),
         {"tenant": tenant_id, "user": user_id},
     ).first()
     if active is None:
         raise SignInRefused("not_active")
+    if name is not None:
+        # Written only when it differs, so an unchanged name costs no row version.
+        conn.execute(
+            text(
+                "UPDATE users SET display_name = :name WHERE id = CAST(:user AS uuid) "
+                "AND display_name IS DISTINCT FROM :name"
+            ),
+            {"name": name, "user": user_id},
+        )
     opened = sessions.open(conn, tenant_id, user_id)
     return SignedIn(tenant_id, user_id, opened.token, opened.expires_at, linked_now)
 
 
-def _known(conn: Connection, sessions: SessionStore, tenant_id: str, link: Any) -> SignedIn:
+def _known(
+    conn: Connection, sessions: SessionStore, tenant_id: str, link: Any, name: str | None
+) -> SignedIn:
     if link["tenant_id"] != tenant_id or link["kind"] != "person":
         raise SignInRefused("not_a_person")
-    return _ordinary(conn, sessions, tenant_id, link["user_id"], linked_now=False)
+    return _ordinary(conn, sessions, tenant_id, link["user_id"], name, linked_now=False)
 
 
 def sign_in_person(
@@ -104,14 +129,19 @@ def sign_in_person(
     subject: str,
     email: str | None,
     email_verified: bool,
+    name: str | None = None,
 ) -> SignedIn:
-    """Signs in the person behind a checked ID token, linking their invite the first time."""
+    """Signs in the person behind a checked ID token, linking their invite the first time.
+
+    `name` must already have passed `gawe.auth.names.check_name`; None leaves the stored name."""
     try:
         with engine.begin() as conn:
             link = _linked_user(conn, issuer, subject)
             if link is not None:
-                return _known(conn, sessions, tenant_id, link)
-            return _first_sign_in(conn, sessions, tenant_id, issuer, subject, email, email_verified)
+                return _known(conn, sessions, tenant_id, link, name)
+            return _first_sign_in(
+                conn, sessions, tenant_id, issuer, subject, email, email_verified, name
+            )
     except IntegrityError as exc:
         if _constraint(exc) != _IDENTITY_PKEY:
             if _constraint(exc) == _IDENTITY_ONE_PER_USER:
@@ -122,7 +152,7 @@ def sign_in_person(
         link = _linked_user(conn, issuer, subject)
         if link is None:
             raise SignInRefused("not_invited")
-        return _known(conn, sessions, tenant_id, link)
+        return _known(conn, sessions, tenant_id, link, name)
 
 
 def _first_sign_in(
@@ -133,6 +163,7 @@ def _first_sign_in(
     subject: str,
     email: str | None,
     email_verified: bool,
+    name: str | None,
 ) -> SignedIn:
     if not email or not email_verified:
         raise SignInRefused("email_unverified")
@@ -162,7 +193,7 @@ def _first_sign_in(
         link = _linked_user(conn, issuer, subject)
         if link is None or link["user_id"] != user_id:
             raise SignInRefused("not_invited")
-        return _known(conn, sessions, tenant_id, link)
+        return _known(conn, sessions, tenant_id, link, name)
     conn.execute(
         text(
             "INSERT INTO user_identities (issuer, subject, tenant_id, user_id, kind) "
@@ -170,7 +201,7 @@ def _first_sign_in(
         ),
         {"iss": issuer, "sub": subject, "tenant": tenant_id, "user": user_id},
     )
-    return _ordinary(conn, sessions, tenant_id, user_id, linked_now=True)
+    return _ordinary(conn, sessions, tenant_id, user_id, name, linked_now=True)
 
 
 def find_service(engine: Engine, *, issuer: str, subject: str, client_id: str) -> ServiceUser:

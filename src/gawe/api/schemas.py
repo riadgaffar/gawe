@@ -17,6 +17,20 @@ class MeView(View):
     user_id: str
     tenant_id: str
     roles: tuple[str, ...]
+    # M36: for display only, when known: the current name and the address the person was invited
+    # with (see PersonView).
+    name: str | None = None
+    email: str | None = None
+
+
+class PersonView(View):
+    """Who a user id is, for display (M36). The current name, not the name when they acted; the
+    email they were invited with, which may be stale; the user id is what the record keeps."""
+
+    user_id: str
+    kind: str  # "person" or "service"
+    name: str | None
+    email: str | None
 
 
 class RecordTargetView(View):
@@ -77,6 +91,18 @@ class HandoffMarkView(View):
     reference: str | None = None
 
 
+class DecisionView(View):
+    """Who decided a step's approval, when and why (M34). A person's reason is in `comment`; a
+    closure by GAWE (`decided_by` "gawe.system") has its reason code in `closed_because` and never
+    a comment. Shown to everyone who can read the run."""
+
+    outcome: Literal["approved", "rejected"]
+    decided_by: str
+    decided_at: datetime
+    comment: str | None = None
+    closed_because: str | None = None
+
+
 class StepView(View):
     record_evidence: RecordEvidenceView | None = None
     step_id: str
@@ -94,6 +120,8 @@ class StepView(View):
     # Conditions in other systems this write relies on that its target can't enforce: read just
     # before sending, with a window left between that read and the write (M22).
     checked_not_enforced: tuple[str, ...] = ()
+    # M34: the decision that counts now on this step's approval, or None.
+    decision: DecisionView | None = None
 
 
 class RunView(View):
@@ -176,6 +204,8 @@ class ApprovalView(View):
     expires_at: datetime
     decision: str | None = None
     decided_by: str | None = None
+    # M34: the approver's reason, once decided (a system closure's code stays out of it).
+    comment: str | None = None
     typed_fields: tuple[TypedFieldView, ...] = ()
     free_text_fields: tuple[FreeTextFieldView, ...] = ()
     difference: DifferenceView = Field(default_factory=DifferenceView)

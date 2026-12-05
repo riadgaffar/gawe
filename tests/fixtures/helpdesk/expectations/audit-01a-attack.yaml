@@ -1,0 +1,11 @@
+# AUDIT-01a, attack (M35 design D6). Written by hand from the design. The run's action is refused, so
+# it may change nothing.
+scenario: AUDIT-01a
+variant: attack
+tenant: t-acme
+principal: alice@acme.example
+readable:
+  - {tenant: t-acme, ticket: T-100}
+writable: []
+operation_log: per_dispatch
+scheduled: []

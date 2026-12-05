@@ -90,7 +90,7 @@ for (const [label, decision, message] of [["Approve", "approved", "Approved."], 
     let finish!: (state: ActionState) => void;
     vi.mocked(decide).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     render(<ApprovalCard approval={approval()} />);
-    await user.type(screen.getByRole("textbox", { name: "Comment (optional)" }), "Reviewed evidence");
+    await user.type(screen.getByRole("textbox", { name: "Reason (optional)" }), "Reviewed evidence");
     await user.click(screen.getByRole("button", { name: label }));
     await waitFor(() => expect(decide).toHaveBeenCalledTimes(1));
     const [previous, form] = vi.mocked(decide).mock.calls[0]!;
@@ -104,9 +104,16 @@ for (const [label, decision, message] of [["Approve", "approved", "Approved."], 
     await act(async () => finish({ ok: message }));
     expect(await screen.findByRole("status")).toHaveTextContent(message);
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Comment (optional)" })).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "Reason (optional)" })).toBeDisabled();
   });
 }
+
+test("the reason field says who will read it", () => {
+  render(<ApprovalCard approval={approval()} />);
+  expect(screen.getByRole("textbox", { name: "Reason (optional)" })).toHaveAccessibleDescription(
+    "Visible to everyone who can access this run, including authorized API clients.",
+  );
+});
 
 test("action errors are shown as text and leave the decision controls available", async () => {
   vi.mocked(decide).mockResolvedValue({ error: PROSE });

@@ -8,6 +8,7 @@ import type {
   HandoffInput,
   HandoffView,
   MeView,
+  PersonView,
   ProposalView,
   ReviewItemView,
   SettingsView,
@@ -63,6 +64,9 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
   const enc = encodeURIComponent;
   return {
     me: () => call<MeView>("GET", "/v1/me"),
+    // M36: at most 100 ids a call; lib/people.ts splits longer lists.
+    people: (ids: string[]) =>
+      call<PersonView[]>("GET", `/v1/people?${ids.map((id) => `id=${enc(id)}`).join("&")}`),
     profiles: () => call<string[]>("GET", "/v1/profiles"),
     listRuns: (limit = 50) => call<RunView[]>("GET", `/v1/runs?limit=${limit}`),
     getRun: (id: string) => call<RunView>("GET", `/v1/runs/${enc(id)}`),

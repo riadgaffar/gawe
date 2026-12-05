@@ -45,6 +45,10 @@ _FOR_STEP = text(
     f"SELECT {_COLUMNS} {_FROM} {_CURRENT_STEP} "
     "WHERE s.run_id = CAST(:run_id AS uuid) AND s.step_key = :step_key ORDER BY a.requested_at"
 )
+_FOR_RUN = text(
+    f"SELECT {_COLUMNS} {_FROM} {_CURRENT_STEP} "
+    "WHERE s.run_id = CAST(:run_id AS uuid) ORDER BY s.step_key, a.requested_at, a.id"
+)
 _LATEST_APPROVED = text(
     f"SELECT {_COLUMNS}, s.tool_version {_FROM} JOIN runs r ON r.id = s.run_id "
     "WHERE r.tenant_id = CAST(:tenant_id AS uuid) AND s.tool_name = :tool "
@@ -133,6 +137,14 @@ class PostgresApprovalStore:
     def for_step(self, run_id: str, step_id: str) -> list[ApprovalRecord]:
         with connection_for(self._bind) as conn:
             rows = conn.execute(_FOR_STEP, {"run_id": run_id, "step_key": step_id}).mappings().all()
+        return [_to_record(row) for row in rows]
+
+    def for_run(self, run_id: str) -> list[ApprovalRecord]:
+        # The current plan's steps only, as `for_step`: an older plan's approvals never show.
+        if not _is_uuid(run_id):
+            return []
+        with connection_for(self._bind) as conn:
+            rows = conn.execute(_FOR_RUN, {"run_id": run_id}).mappings().all()
         return [_to_record(row) for row in rows]
 
     def open_approvals(self) -> list[ApprovalRecord]:

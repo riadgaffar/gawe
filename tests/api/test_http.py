@@ -69,6 +69,8 @@ def test_me_returns_only_the_callers_identity() -> None:
         "user_id": "bob",
         "tenant_id": "t1",
         "roles": ["legal_reviewer"],
+        "name": None,  # M36: this app has no people directory
+        "email": None,
     }
     roles = c.http.get("/v1/me", headers=c.h("carol")).json()["roles"]
     assert roles == ["case_manager", "legal_reviewer"]  # sorted, stable

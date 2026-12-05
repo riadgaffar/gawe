@@ -18,7 +18,11 @@ The file holds no signing keys: each import makes its own, so tokens from one Ke
 verify against another.
 
 - **People:** `alice` (alice@dev.test, case manager) and `bob` (bob@dev.test, legal reviewer),
-  both with verified emails. They match the people in `scripts/seed_dev.sql`.
+  both with verified emails. They match the people in `scripts/seed_dev.sql`. Both hold the
+  realm's default roles, as people in a real realm do, so they can use Keycloak's account console.
+- **Names (M36):** the realm's user profile lets only an admin change `firstName` and `lastName`,
+  which make up the `name` claim GAWE shows. A person's own change through the account console or
+  its API is refused. The live tests check both a rename by an admin and a refused self-rename.
 - **`gawe-ui`:** the UI's client. It uses the authorization code flow with PKCE S256 and has one
   callback, `http://localhost:3000/auth/callback/keycloak`.
 - **`gawe-script-a`, `gawe-script-b`:** two scripts with service accounts. Their access tokens
@@ -33,6 +37,6 @@ again. GAWE knows people and scripts by issuer and subject once linked, and refu
 subject for someone already linked. Without fixed IDs, a recreated Keycloak gave everyone new
 ones and locked them out. Don't remove the IDs, and give any new user or service account one.
 
-The UI client's access tokens also carry `gawe-api`. That lets the live tests show that a
+The UI client's access tokens also carry `gawe-api` (and `account`, from the default roles). That lets the live tests show that a
 person's access token is refused because it isn't a registered service, not because of its
 audience.

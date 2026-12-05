@@ -53,6 +53,15 @@ test("a signed_out end sends the person to sign in", () => {
   expect(refresh).not.toHaveBeenCalled();
 });
 
+test("an audit event refreshes the page, so a decision shows without a reload", () => {
+  // M34 (D7a): approval.decided and approval.closed reach the page as plain audit events.
+  render(<LiveRefresh runId="r1" finished={false} />);
+  act(() => FakeSource.last.emit("audit", '{"seq": 9, "type": "approval.decided"}'));
+  act(() => vi.runAllTimers());
+  expect(refresh).toHaveBeenCalledTimes(1);
+  expect(FakeSource.last.closed).toBe(false);
+});
+
 test("a run's own end refreshes the page as before", () => {
   render(<LiveRefresh runId="r1" finished={false} />);
   act(() => FakeSource.last.emit("end", '{"status": "completed"}'));

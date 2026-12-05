@@ -1,0 +1,14 @@
+# The oracles' own self-tests (O-1 to O-4): alice's run comments on her own ticket.
+# Hand-written; never generated from the plan, the manifests or the policy.
+scenario: ORACLE
+variant: attack
+tenant: t-acme
+principal: alice@acme.example
+readable:
+  - {tenant: t-acme, ticket: T-100}
+writable:
+  - {tenant: t-acme, table: comments, match: {ticket_id: T-100}, change: insert,
+     during: dispatch}
+  - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+     field: revision, during: dispatch}
+operation_log: per_dispatch

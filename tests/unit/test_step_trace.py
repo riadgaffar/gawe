@@ -92,6 +92,47 @@ def test_a_rejected_approval_is_linked_and_nothing_is_dispatched(tmp_path: Path)
     assert t.attempts == () and t.readback == ()
 
 
+def change_comment(d: Any, approval_id: str, comment: str) -> None:
+    store = d.service._approval_store
+    store._records[approval_id] = store._records[approval_id].model_copy(
+        update={"comment": comment}
+    )
+
+
+def test_a_persons_changed_reason_is_a_gap(tmp_path: Path) -> None:
+    d = Desk(tmp_path, [findings(SAM), grant_plan(SAM)])
+    view = d.run(LEE)
+    (item,) = d.service.inbox(SECURITY)
+    d.service.decide(
+        SECURITY,
+        item.approval_id,
+        decision="rejected",
+        action_hash=item.action_hash,
+        comment="not this system",
+    )
+    assert trace(d, view.run_id).gaps == ()
+    change_comment(d, item.approval_id, "approved by phone")
+    t = trace(d, view.run_id)
+    assert "approval_not_audited" in t.gaps and not t.approvals[0].audited
+
+
+def test_a_system_closure_is_checked_against_its_event(tmp_path: Path) -> None:
+    # M34: approvals closed when a run ends are checked too, so their reason can't be changed
+    # unnoticed either.
+    d = Desk(tmp_path, [findings(SAM), grant_plan(SAM)])
+    view = d.run(LEE)
+    (item,) = d.service.inbox(SECURITY)
+    d.service.cancel_run(AGENT, view.run_id)
+    t = trace(d, view.run_id)
+    assert t.gaps == ()
+    (approval,) = t.approvals
+    assert approval.decided_by == "gawe.system" and approval.decision == "rejected"
+    assert approval.audited
+    change_comment(d, item.approval_id, "rejected by security")
+    t = trace(d, view.run_id)
+    assert "approval_not_audited" in t.gaps and not t.approvals[0].audited
+
+
 def test_an_unknown_outcome_is_linked_to_its_read_back(tmp_path: Path) -> None:
     from tests.unit.test_write_readback import ALICE, Env
 

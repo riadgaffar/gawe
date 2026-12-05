@@ -9,7 +9,14 @@ import { handoffCardModel } from "@/lib/handoff-view";
 
 // A prepare-only action (M20): the engine prepared it and will never send it. The person does it
 // by hand in the target system, then says whether they did.
-export function HandoffCard({ handoff }: { handoff: HandoffView }) {
+// `requestedBy` is the requester as the page labelled them (M36); without it, the user id.
+export function HandoffCard({
+  handoff,
+  requestedBy,
+}: {
+  handoff: HandoffView;
+  requestedBy?: string;
+}) {
   const [state, action] = useActionState<ActionState, FormData>(markHandoff, null);
   const done = Boolean(state?.ok);
   const card = handoffCardModel(handoff);
@@ -23,7 +30,7 @@ export function HandoffCard({ handoff }: { handoff: HandoffView }) {
       <p>GAWE prepared this and will not send it. Do it yourself in the target system, then mark it.</p>
       {card.policy && <p className="muted">{card.policy}</p>}
       <p className="muted">
-        Requested by {handoff.requested_by} ·{" "}
+        Requested by {requestedBy ?? handoff.requested_by} ·{" "}
         <Link href={`/runs/${encodeURIComponent(handoff.run_id)}`}>run</Link> · step {handoff.step_id}
       </p>
       <div>

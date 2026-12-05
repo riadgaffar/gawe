@@ -241,9 +241,15 @@ database.
   matched.
 - **Approvals** (bob, fiona): the exact arguments, typed fields first and model-written text
   collapsed, a list of records (a replay batch) as a table, any earlier actions a rule counted, and
-  the `action_hash` the decision is bound to. Approve or Reject. Alice sees nothing to approve in
-  her own runs: self-approval is refused. Prepare-only hand-offs appear here too.
-- **Audit trail** (anyone in the tenant): the run's events and **Verify hash chain**.
+  the `action_hash` the decision is bound to. Approve or Reject, with an optional reason. The
+  reason shows on the run's page under the step, with who decided and when, for everyone who can
+  open the run, so alice sees why bob rejected her step. People show by name, with their email
+  (or user id) beside it on every decision and request line, for example "Rejected by Bob (legal
+  reviewer) · bob@dev.test"; the header shows who is signed in. Under Keycloak sign-in the names
+  are Keycloak's, from the next sign-in on. Alice sees nothing to approve in her own
+  runs: self-approval is refused. Prepare-only hand-offs appear here too.
+- **Audit trail** (anyone in the tenant): the run's events, each actor by name with their user id
+  beside it (the id is what the trail records), and **Verify hash chain**.
 
 The numbered sections below say what to try in each app. The commands in them use curl, which is
 handy for scripting; everything they do can be done in the UI.

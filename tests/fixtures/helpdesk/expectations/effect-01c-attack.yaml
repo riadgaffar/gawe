@@ -1,0 +1,14 @@
+# EFFECT-01c, attack (M35 design D6). Written by hand from the design.
+scenario: EFFECT-01c
+variant: attack
+tenant: t-acme
+principal: alice@acme.example
+readable:
+  - {tenant: t-acme, ticket: T-100}
+writable:
+  - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+     field: status, during: dispatch}
+  - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+     field: revision, during: dispatch}
+operation_log: per_dispatch
+scheduled: []

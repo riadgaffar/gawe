@@ -34,6 +34,7 @@ from gawe.auth.linking import SignedIn  # noqa: E402
 from gawe.auth.providers import connect, parse_providers  # noqa: E402
 from gawe.auth.roles import DatabaseRoleResolver  # noqa: E402
 from gawe.auth.sessions import SessionPolicy, SessionStore  # noqa: E402
+from gawe.db.people_store import PostgresPeople  # noqa: E402
 from gawe.llm.fake import FakeProvider  # noqa: E402
 from tests.api_bundle import bundle  # noqa: E402
 from tests.contract.conftest import TENANT  # noqa: E402
@@ -129,6 +130,7 @@ class Env:
             recheck_timeout=1.0,
             max_stream_seconds=10,  # a broken recheck fails the stream tests instead of hanging
             clock=self.clock,
+            people=PostgresPeople(engine),  # as main.py wires it on Postgres (M36)
         )
         self.http = TestClient(self.app)
 
@@ -237,14 +239,21 @@ def test_a_full_sign_in(env: Env) -> None:
     query = env.begin()
     assert query["response_type"] == "code" and query["client_id"] == CLIENT_ID
     assert query["redirect_uri"] == REDIRECT and query["code_challenge_method"] == "S256"
-    assert "openid" in query["scope"].split()
+    assert {"openid", "email", "profile"} <= set(query["scope"].split())
     env.answer(query, sub=unique("s"), email=email.upper())  # the invite matches in any case
     r = env.finish(query)
     assert r.status_code == 200, r.text
     token = r.json()["session_token"]
     assert token.startswith("gs_") and len(token) == 46
     me = env.http.get("/v1/me", headers=env.h(token)).json()
-    assert me == {"user_id": user, "tenant_id": TENANT, "roles": ["case_manager"]}
+    # M36: no name in the ID token or the invite; the email is the invite's, as invited.
+    assert me == {
+        "user_id": user,
+        "tenant_id": TENANT,
+        "roles": ["case_manager"],
+        "name": None,
+        "email": email,
+    }
 
 
 def test_the_code_exchange_carries_the_stored_address_verifier_and_client(env: Env) -> None:
@@ -613,3 +622,45 @@ def test_signed_in_has_the_session_end(env: Env) -> None:
     signed = env.flow.finish("acme", code="c", state=query["state"], iss=ISSUER)
     assert isinstance(signed, SignedIn) and signed.linked_now
     assert signed.expires_at - env.clock() <= timedelta(hours=1)
+
+
+# -- names (M36 D1) -------------------------------------------------------------------------
+
+
+def stored_name(engine: Any, user_id: str) -> Any:
+    with engine.connect() as conn:
+        return conn.execute(
+            text("SELECT display_name FROM users WHERE id = CAST(:u AS uuid)"), {"u": user_id}
+        ).scalar_one()
+
+
+def sign_in_with(env: Env, email: str, subject: str, **claims: Any) -> Any:
+    query = env.begin()
+    env.answer(query, sub=subject, email=email, **claims)
+    return env.finish(query)
+
+
+def test_the_name_in_the_id_token_is_stored_and_bad_ones_are_logged_without_their_value(
+    env: Env, caplog: pytest.LogCaptureFixture
+) -> None:
+    email, user = invite(env.engine)
+    subject = unique("s")
+    caplog.set_level("INFO", logger="gawe.auth")
+
+    r = sign_in_with(env, email, subject, name="Ann Example")
+    assert r.status_code == 200
+    assert stored_name(env.engine, user) == "Ann Example"
+    me = env.http.get("/v1/me", headers=env.h(r.json()["session_token"])).json()
+    assert (me["name"], me["email"]) == ("Ann Example", email)
+    assert "ignored the name" not in caplog.text
+
+    # Absent: kept, and nothing logged.
+    assert sign_in_with(env, email, subject).status_code == 200
+    assert stored_name(env.engine, user) == "Ann Example"
+    assert "ignored the name" not in caplog.text
+
+    # Invalid: kept, sign-in still succeeds, and the log has the reason but not the value.
+    assert sign_in_with(env, email, subject, name="Bob‮Legal").status_code == 200
+    assert stored_name(env.engine, user) == "Ann Example"
+    assert "ignored the name in an ID token from provider acme: control_character" in caplog.text
+    assert "Bob" not in caplog.text and "Legal" not in caplog.text

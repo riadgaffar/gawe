@@ -73,6 +73,21 @@ def test_tokens_are_written_for_every_person_and_sign_each_one_in(tmp_path: Path
             assert who.roles == frozenset(person.roles)
 
 
+def test_the_token_file_names_people_as_the_postgres_seed_does(tmp_path: Path) -> None:
+    # M36: both stores show the same name and email for each demo person.
+    from gawe.demo.__main__ import seed_sql
+    from gawe.demo.companies import email, shown_name
+
+    write_tokens(tmp_path / "demo")
+    auth = TokenAuthenticator.from_file(tmp_path / "demo" / "api-tokens.json")
+    sql = seed_sql()
+    for company in COMPANIES:
+        for person in company.people:
+            (found,) = auth.people.lookup(company.tenant_id, [person.user_id])
+            assert (found.name, found.email) == (shown_name(company, person), email(person))
+            assert f"'{email(person)}', '{shown_name(company, person)}'" in sql
+
+
 def test_tokens_are_new_each_time(tmp_path: Path) -> None:
     first, second = write_tokens(tmp_path / "a"), write_tokens(tmp_path / "b")
     assert set(first.values()).isdisjoint(second.values())
@@ -158,3 +173,21 @@ def test_without_the_demo_model_there_is_no_fixture(
     tokens = env(monkeypatch, tmp_path, "anthropic")
     monkeypatch.setattr(main, "_provider_from_env", lambda: FakeProvider([]))
     assert runs_seen_by_careful_alice(main.create_app_from_env(), tokens) == []
+
+
+def test_the_api_in_demo_mode_names_people_from_the_token_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from gawe.api.main import create_app_from_env
+
+    tokens = env(monkeypatch, tmp_path, "demo")
+    http = TestClient(create_app_from_env())
+    careful = BY_KEY["careful"]
+    alice, bob = careful.person("case_manager"), careful.person("legal_reviewer")
+    headers = {"Authorization": f"Bearer {tokens[alice.key]}"}
+    me = http.get("/v1/me", headers=headers).json()
+    assert me["name"] == "Alice (Careful Co., case manager)"
+    found = http.get("/v1/people", params={"id": [bob.user_id]}, headers=headers).json()
+    assert [(p["name"], p["email"]) for p in found] == [
+        ("Bob (Careful Co., legal reviewer)", f"{bob.key}@demo.example")
+    ]

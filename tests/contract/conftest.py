@@ -31,6 +31,7 @@ class Backend:
     approvals: ApprovalStore
     executions: ExecutionStore
     run_id: str
+    conn: Any = None  # Postgres only: the test's connection, for writing rows the stores don't
 
 
 def create_run(conn: Any) -> str:
@@ -122,6 +123,7 @@ def backend(request: pytest.FixtureRequest) -> Iterator[Backend]:
             PostgresApprovalStore(conn),
             PostgresExecutionStore(conn),
             run_id,
+            conn,
         )
     finally:
         conn.rollback()

@@ -68,6 +68,31 @@ def test_email_verified_as_a_string_does_not_count(issuer: TestIssuer) -> None:
     assert claims.email_verified is False
 
 
+# -- the name (M36 D1) --------------------------------------------------------------------
+
+
+def test_no_name_claim_gives_no_name_and_no_problem(issuer: TestIssuer) -> None:
+    claims = check(issuer, issuer.sign(issuer.id_claims()))
+    assert (claims.name, claims.name_problem) == (None, None)
+
+
+def test_a_valid_name_is_cleaned_and_kept(issuer: TestIssuer) -> None:
+    claims = check(issuer, issuer.sign(issuer.id_claims(name="  Ann   Example ")))
+    assert (claims.name, claims.name_problem) == ("Ann Example", None)
+
+
+@pytest.mark.parametrize(
+    ("value", "problem"),
+    [(None, "not_text"), (["Ann"], "not_text"), ("Ann\u202eX", "control_character"), ("", "empty")],
+)
+def test_a_bad_name_is_dropped_with_its_reason_and_the_token_still_passes(
+    issuer: TestIssuer, value: object, problem: str
+) -> None:
+    claims = check(issuer, issuer.sign(issuer.id_claims(name=value)))
+    assert (claims.name, claims.name_problem) == (None, problem)
+    assert claims.subject == "person-1"
+
+
 # -- header and signature -----------------------------------------------------------------
 
 

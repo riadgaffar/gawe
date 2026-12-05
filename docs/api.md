@@ -71,7 +71,8 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /healthz` | anyone | liveness |
 | `GET /v1/auth/providers`, `POST /v1/auth/oidc/start`, `/finish`, `POST /v1/auth/signout` | anyone, OIDC mode only | sign-in, see [Authentication](#authentication) |
 | `GET /v1/demo` | anyone, demo mode only | the packaged demo's companies, people and scenes; `404` unless the API runs the scripted demo model. See [The scripted demo model](#the-scripted-demo-model-m29) |
-| `GET /v1/me` | any user, *service* | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token) |
+| `GET /v1/me` | any user, *service* | the caller's `user_id`, `tenant_id` and `roles` (used by the UI to check a token), and their `name` and `email` when GAWE knows them, else `null`; see [People and names](#people-and-names-m36) |
+| `GET /v1/people?id=…` | any user (not a *service*) | the people and scripts behind up to 100 user ids in the caller's tenant, for display; see [People and names](#people-and-names-m36) |
 | `GET /v1/tools` | any user, *service* | registered tools with input schemas |
 | `GET /v1/profiles` | any user | the profiles a run may be started with here, sorted; the UI offers only samples for these |
 | `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
@@ -79,7 +80,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |
 | `POST /v1/runs` | any user, *service* | start a run: `{objective, profile, document?, source_id?, model_mode?}`. Returns `201` with the new run; planning and execution continue in the background. See [Runs started from a record](#runs-started-from-a-record) |
 | `GET /v1/runs?limit=` | any user, *service* | the tenant's runs, newest first; for a service, only the runs it started |
-| `GET /v1/runs/{id}` | any user in tenant, *service* (its own runs) | run, steps, policy outcome and evaluated checks per step, each write step's verification record, and the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)) |
+| `GET /v1/runs/{id}` | any user in tenant, *service* (its own runs) | run, steps, policy outcome and evaluated checks per step, each write step's verification record, the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)), and who decided its approval, when and why (`decision`, see [Decisions and reasons](#decisions-and-reasons-m34)) |
 | `GET /v1/runs/{id}/verification` | any user in tenant | independent read-back records for the run, see [Independent write verification](#independent-write-verification) |
 | `GET /v1/runs/{id}/steps/{step_id}/trace` | any user in tenant | one step's records joined by hash and key, with any broken link named, see [Tracing a step](#tracing-a-step) |
 | `GET /v1/runs/{id}/steps/{step_id}/undo` | any user in tenant | captured undo record and later direct output consumers; see [Undoing a rating](#undoing-a-rating) |
@@ -90,7 +91,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/runs/{id}/audit/verify` | any user in tenant | recompute the hash chain and check it against its anchor, see below |
 | `GET /v1/runs/{id}/events` | any user in tenant, *service* (its own runs) | server-sent events, see below |
 | `GET /v1/approvals` | approver | open approvals this caller could decide now |
-| `POST /v1/approvals/{id}/decision` | approver | `{decision: "approved"\|"rejected", action_hash, comment?}` |
+| `POST /v1/approvals/{id}/decision` | approver | `{decision: "approved"\|"rejected", action_hash, comment?}`; returns the approval with its `comment`. The comment is the approver's reason: everyone who can read the run sees it, see [Decisions and reasons](#decisions-and-reasons-m34) |
 | `GET /v1/handoffs` | the role the setting names, not the requester | prepared actions this caller could mark now, see [Hand-offs](#hand-offs) |
 | `POST /v1/handoffs/{run_id}/{step_id}` | the same | `{outcome: "done"\|"not_done", action_hash, reference?}`, once |
 | `GET /v1/review-items?status=` | `legal_reviewer` | next-day review items in the tenant; `status` is `open` (default), `confirmed`, `missed_risk` or `all` |
@@ -360,6 +361,92 @@ system.
 
 The engine records the person's word; it can't confirm what they did in the target system.
 
+## Decisions and reasons (M34)
+
+Each step on the run view carries `decision`: who decided its approval, when and why, or `null`.
+
+| Field | What it holds |
+|---|---|
+| `outcome` | `approved` or `rejected` |
+| `decided_by` | the approver's user id, or `gawe.system` when GAWE closed the approval |
+| `decided_at` | when |
+| `comment` | the approver's reason, as typed (up to 2000 characters), or `null`; always `null` for `gawe.system` |
+| `closed_because` | GAWE's reason code for a closure, or `null`; always `null` for a person |
+
+**Which approval counts:** the latest request for the step's current `action_hash`, if decided;
+the same rule execution uses. While a newer request is open, `decision` is `null`, even if an
+older request for the same action was decided. Approvals for an older snapshot of the step (a
+recipient change) and from an older plan never show.
+
+**Who can read it:** everyone who can read the run: every person in the tenant, and a script for
+its own runs only. The approval returned by the decision route carries the same `comment`.
+Comments recorded before M34 became visible this way too.
+
+**GAWE's closures.** When a run ends with an approval still open, GAWE rejects it as
+`gawe.system`, with `closed_because` set to `run_` and the run's final status. The UI shows each
+as a closure, never as someone's rejection:
+
+| `closed_because` | Shown as |
+|---|---|
+| `run_cancelled` | Closed by GAWE: the run was cancelled. |
+| `run_failed` | Closed by GAWE: the run failed. |
+| `run_denied` | Closed by GAWE: the run was denied by policy. |
+| `run_unknown` | Closed by GAWE: the run ended with an unknown result. |
+| `run_completed` | Closed by GAWE: the run ended. |
+| anything else | Closed by GAWE because the run ended. |
+
+**What reads the reason:** people and scripts, through these views. GAWE does not feed it into the
+Reader, the Planner, policy or its history, or any audit payload; scripts that read their runs
+decide for themselves what to do with it.
+
+**Integrity:** the audit trail keeps only the comment's hash, in `approval.decided`; a closure's
+code is in `approval.closed`. The step trace checks both against the stored text, so a changed
+reason shows there as `approval_not_audited`. The run view shows the stored text without
+re-checking it.
+
+## People and names (M36)
+
+Records keep user ids. The UI shows people by name through one lookup:
+
+```
+GET /v1/people?id=<user id>&id=<user id>…
+```
+
+- **Answer:** `[{user_id, kind, name, email}]`, one entry for each id found, once each, in the
+  order asked. `kind` is `person` or `service`. `name` and `email` may be `null`; a service never
+  has an email.
+- **Who:** any person in the tenant, whatever their roles. A script gets `403`.
+- **Boundary:** the caller's tenant. An id from another tenant is left out exactly like an id that
+  doesn't exist, so the answer can't tell them apart. Disabled people still come back: their
+  decisions still need a label.
+- **Limits:** up to 100 ids a request (`422` above that); no ids is `[]`. The UI asks in batches of
+  100 at once, and a failed batch leaves its ids shown as ids.
+- **`/v1/me`** carries the caller's own `name` and `email` the same way.
+
+**Where names come from.** Under OIDC sign-in, from the `name` claim in the ID token at each
+sign-in ([OIDC](oidc.md#names)); before the first sign-in, or when the claim is missing or refused,
+from the operator's `--name`. Under token sign-in, from the token file's optional `name` and
+`email`. Every name passes one rule on the way in and again on the way out: text only; no control,
+format or line-break characters (bidi overrides and zero-width characters included); normalised to
+NFC; spaces trimmed and collapsed; 1 to 100 characters. A stored name that breaks it comes back as
+`null`.
+
+**What a name on a page means:**
+- **It is the person's current name**, not their name when they acted. A renamed approver shows
+  under the new name on old decisions. A rename at the provider shows after that person's next
+  sign-in.
+- **The email is the address the person was invited with.** It isn't a verified, current address
+  at their provider, and it can be stale.
+- **The user id is the record.** The audit trail, the step trace and every stored decision keep
+  it. The audit page shows each actor's id beside the name.
+
+**Names are display only.** Permissions, roles, policy, the models, the audit trail, events and
+benchmarks use user ids. No name is written to an audit payload, sent on the event stream, or
+passed to a model or to policy. Because a person may be able to set their own name at the
+provider, every line that records a decision or a request ("Rejected by …", "Requested by …",
+"proposed by …") shows the email, or the user id, beside the name: neither can be chosen in GAWE,
+and both are unique in the tenant.
+
 ## What targets guarantee
 
 Each app declares, per write tool version, what its target system guarantees, and startup
@@ -471,7 +558,7 @@ is a `404`.
 | `args_hash`, `action_hash` | the hash of its resolved arguments, and its action hash |
 | `superseded_hashes` | earlier action hashes a recorded recipient change replaced |
 | `decision` | outcome, rule ids, approver role, the hash it's bound to, `signature_valid`, and `audited` (its `policy.decided` event is in the trail) |
-| `approvals` | each approval: id, hash, `current` (bound to the current hash), role, who asked and when, the decision, who and when, `audited` |
+| `approvals` | each approval: id, hash, `current` (bound to the current hash), role, who asked and when, the decision, who and when, `audited` (a person's decision and comment match `approval.decided`; a closure by GAWE and its code match `approval.closed`) |
 | `attempts` | each attempt: number, status, operation key, the hash that key derives from (`null` when none), error code, output hash, times |
 | `conditions` | the step's `condition.checked` events, counted by result |
 | `handoff` | the hand-off, if the step is prepare-only |
@@ -561,7 +648,8 @@ approver has to see what they are approving and a person doing it by hand has to
 other place argument values appear, along with M27’s validated `record_evidence` projection: the bounded fields a read-back compares, such as accepted
 email recipients, contract id, risk level, account, system, level, signer and deal value. Email
 subject and body and CRM summaries appear only as digests. They are visible to users in the run's
-tenant, like the run itself.
+tenant, like the run itself. An approver's reason (M34) appears on the run view and on the decided
+approval, visible the same way; the audit trail keeps only its hash.
 
 A step's `policy_checks` name the rule, the argument path, the operator and whether the value was
 unreadable; never the value or the operand. Review items carry ids, the day, a reason and, for a

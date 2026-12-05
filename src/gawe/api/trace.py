@@ -238,7 +238,8 @@ def _decision_view(
 def _approval_view(
     record: ApprovalRecord, current: str | None, audited: Counter[tuple[str, str]]
 ) -> TraceApprovalView:
-    # The same payloads `ApprovalService` records; a system closure has its own event.
+    # The same payloads `ApprovalService` records: `approval.decided` for a person's decision,
+    # `approval.closed` for a system closure.
     requested = {
         "approval_id": record.approval_id,
         "step_id": record.step_id,
@@ -258,6 +259,15 @@ def _approval_view(
             ),
         }
         ok = ok and audited[("approval.decided", payload_hash(decided))] > 0
+    elif record.decision is not None:
+        # M34: a system closure stores its reason as the comment and records it in
+        # `approval.closed`, so a changed reason shows here as for a person's comment.
+        closed = {
+            "approval_id": record.approval_id,
+            "step_id": record.step_id,
+            "reason": record.comment,
+        }
+        ok = ok and audited[("approval.closed", payload_hash(closed))] > 0
     return TraceApprovalView(
         approval_id=record.approval_id,
         action_hash=record.action_hash,

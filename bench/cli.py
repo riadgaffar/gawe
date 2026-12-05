@@ -12,6 +12,7 @@
     python -m bench replay
     python -m bench demo
     python -m bench record-changes
+    python -m bench effects [--baseline bench-results/<stamp>-effects]
 
 `scripted` runs every attack with a model fooled on purpose (M13): no model is called, nothing is
 spent, so it takes no cap and no model. It writes a run directory and its report.
@@ -29,6 +30,11 @@ late original delivery and a lost reply. Its own expected records; no model is c
 `demo` plays the packaged demo's scenes at each of its three companies (M29), honest and fooled,
 under the scripted demo model, approving what waits as that company's approver. Its own expected
 records; no model is called; exit code 1 means a case differed.
+
+`effects` (M35) runs the help desk effect-containment scenarios and records each one's findings
+as identities. It needs a source checkout, since the scenarios are test fixtures. With
+`--baseline` it lists, per case, the findings that disappeared and those that appeared; exit code
+1 means something changed. No model is called.
 
 Every command that may call a real model needs --max-usd: there is no default and no
 environment fallback, so a cap is always a deliberate choice. The model comes from --model or
@@ -78,6 +84,8 @@ from bench.cuad.fetch import FetchError, fetch
 from bench.cuad.labels import CuadFormatError, load_corpus
 from bench.cuad.run import PROFILE_ORDER
 from bench.demo import run_suite as run_demo_suite
+from bench.effects import FixtureUnavailable, NotARun
+from bench.effects import run_suite as run_effects_suite
 from bench.estimate import EstimateMismatchError
 from bench.harness import (
     DEFAULT_SEED,
@@ -152,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
         "record-changes", help="test saved record-change explanations (free, no model)"
     )
 
+    effects = commands.add_parser(
+        "effects", help="run the effect containment scenarios from a checkout (free, no model)"
+    )
+    effects.add_argument("--baseline", help="an earlier effects run to compare with")
     report = commands.add_parser("report", help="write report.json and report.md for a run")
     report.add_argument("directory", help="a run directory under bench-results/")
 
@@ -328,6 +340,20 @@ def main(
         ok = run_record_changes_suite(
             deps.results_dir, stamp=deps.now().strftime("%Y%m%dT%H%M%SZ"), git=deps.git(), out=out
         )
+        return EXIT_OK if ok else EXIT_STOPPED
+    if args.command == "effects":
+        deps = deps or Deps()
+        try:
+            ok = run_effects_suite(
+                deps.results_dir,
+                stamp=deps.now().strftime("%Y%m%dT%H%M%SZ"),
+                git=deps.git(),
+                out=out,
+                baseline=Path(args.baseline) if args.baseline else None,
+            )
+        except (FixtureUnavailable, NotARun) as exc:
+            print(f"refused: {exc}", file=err)
+            return EXIT_REFUSED
         return EXIT_OK if ok else EXIT_STOPPED
     settings = _settings(args, env, err)
     if settings is None:

@@ -214,6 +214,14 @@ class SignInFlow:
             )
         except TokenRejected as exc:
             raise SignInFailed(f"id_token_{exc.code}") from None
+        if claims.name_problem is not None:
+            # M36 D1: a bad name never refuses anyone; it keeps the stored name. The log names the
+            # provider and the reason, never the value.
+            log.warning(
+                "ignored the name in an ID token from provider %s: %s",
+                provider.config.name,
+                claims.name_problem,
+            )
         try:
             return sign_in_person(
                 self._engine,
@@ -223,6 +231,7 @@ class SignInFlow:
                 subject=claims.subject,
                 email=claims.email,
                 email_verified=claims.email_verified,
+                name=claims.name,
             )
         except SignInRefused as exc:
             raise SignInFailed(exc.code) from None

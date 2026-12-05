@@ -41,6 +41,15 @@ class Company:
         return next(p for p in self.people if role in p.roles)
 
 
+def shown_name(company: Company, person: Person) -> str:
+    """The name the demo gives a person, in its Postgres seed and its token file (M36)."""
+    return f"{person.name} ({company.name}, {person.title})"
+
+
+def email(person: Person) -> str:
+    return f"{person.key}@demo.example"
+
+
 def _people(company: str, n: int) -> tuple[Person, ...]:
     base = f"00000000-0000-0000-0000-0000000c{n}"  # each id ends in three more hex digits
     return (
@@ -103,6 +112,9 @@ def write_tokens(directory: Path) -> dict[str, str]:
                 "tenant_id": c.tenant_id,
                 "user_id": p.user_id,
                 "roles": list(p.roles),
+                # M36: for display; the same as the Postgres seed, so both stores show the same.
+                "name": shown_name(c, p),
+                "email": email(p),
             }
             for c in COMPANIES
             for p in c.people

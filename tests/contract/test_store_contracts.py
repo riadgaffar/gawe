@@ -20,7 +20,7 @@ from gawe.core.records import (
     StepRecord,
 )
 from gawe.core.statemachine import IllegalTransitionError, StepStatus
-from tests.contract.conftest import ALICE, BOB, Backend
+from tests.contract.conftest import ALICE, BOB, Backend, create_run
 from tests.helpers import DIGEST, signer
 
 H = "a" * 64
@@ -205,6 +205,81 @@ def test_a_decided_approval_frees_the_step_for_a_new_request(backend: Backend) -
     )
     backend.approvals.add(approval(backend))
     assert len(backend.approvals.for_step(backend.run_id, "s1")) == 2
+
+
+def _decide(b: Backend, record: ApprovalRecord, decision: str, minutes: int) -> None:
+    b.approvals.record_decision(
+        record.approval_id,
+        decided_by=BOB,
+        decision=decision,  # type: ignore[arg-type]
+        comment=f"{decision} at {minutes}",
+        decided_at=T0 + timedelta(minutes=minutes),
+    )
+
+
+def test_for_run_returns_what_for_step_returns_for_every_step(backend: Backend) -> None:
+    # M34: the run view reads a run's approvals at once; it must see what each step sees.
+    for sid in ("s2", "s1", "s3"):
+        add_step(backend, sid)
+    first = approval(backend, "s1")
+    backend.approvals.add(first)
+    _decide(backend, first, "rejected", 1)
+    again = approval(backend, "s1", requested_at=T0 + timedelta(minutes=2))
+    backend.approvals.add(again)
+    only = approval(backend, "s2", action_hash=H2)
+    backend.approvals.add(only)
+    _decide(backend, only, "approved", 3)
+    # Another run's approval stays out.
+    other_run = create_run(backend.conn) if backend.conn is not None else str(uuid.uuid4())
+    add_step(Backend(backend.name, backend.steps, backend.approvals, backend.executions, other_run))
+    backend.approvals.add(approval(backend, "s1", run_id=other_run))
+
+    found = backend.approvals.for_run(backend.run_id)
+    assert [(r.step_id, r.requested_at) for r in found] == sorted(
+        (r.step_id, r.requested_at) for r in found
+    )
+    for sid in ("s1", "s2", "s3"):
+        assert [r for r in found if r.step_id == sid] == backend.approvals.for_step(
+            backend.run_id, sid
+        )
+    expected = [first.approval_id, again.approval_id, only.approval_id]
+    assert [r.approval_id for r in found] == expected
+
+
+def test_for_run_of_an_unknown_run_is_empty(backend: Backend) -> None:
+    assert backend.approvals.for_run(str(uuid.uuid4())) == []
+    assert backend.approvals.for_run("not-a-run") == []
+
+
+def test_an_older_plans_approvals_never_show(backend: Backend) -> None:
+    # The engine never re-plans today; Postgres's current-plan join keeps an older plan's
+    # approvals out if a run ever gets a second plan, even under a reused step id.
+    if backend.conn is None:
+        pytest.skip("only Postgres keeps plan versions; the memory store has none")
+    from sqlalchemy import text
+
+    add_step(backend, "s1")
+    old = approval(backend, "s1")
+    backend.approvals.add(old)
+    _decide(backend, old, "approved", 1)
+    backend.conn.execute(
+        text(
+            "INSERT INTO plans (run_id, version, steps, planner_model) "
+            "VALUES (CAST(:r AS uuid), 2, '[]', 'fake')"
+        ),
+        {"r": backend.run_id},
+    )
+    backend.conn.execute(
+        text("UPDATE runs SET current_plan_version = 2 WHERE id = CAST(:r AS uuid)"),
+        {"r": backend.run_id},
+    )
+    assert backend.approvals.for_run(backend.run_id) == []
+    assert backend.approvals.for_step(backend.run_id, "s1") == []
+    add_step(backend, "s1")
+    new = approval(backend, "s1", requested_at=T0 + timedelta(minutes=5))
+    backend.approvals.add(new)
+    assert backend.approvals.for_run(backend.run_id) == [new]
+    assert backend.approvals.for_step(backend.run_id, "s1") == [new]
 
 
 def test_unknown_approval_ids(backend: Backend) -> None:

@@ -4,7 +4,8 @@ Two authenticators exist, one per deployment (`GAWE_AUTH`):
 - `TokenAuthenticator` (token mode, the default, for development and the demo): random secrets
   given out of band. The server keeps only their SHA-256 hashes (in a JSON file named by
   `GAWE_API_TOKENS_FILE`), so a leaked config file doesn't leak working credentials. Each hash
-  maps to a fixed identity: tenant, user and roles.
+  maps to a fixed identity: tenant, user and roles. An entry may also give the person's `name`
+  and `email`, for display only (M36); they become the authenticator's `people`.
 - `gawe.auth.authenticator.OidcAuthenticator` (M32): GAWE sessions for people and provider
   tokens for registered services, with roles from the database.
 """
@@ -16,7 +17,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
+
+from gawe.api.people import PeopleDirectory, Person
+from gawe.auth.names import check_name
 
 MIN_TOKEN_CHARS = 32
 
@@ -81,11 +85,17 @@ def parse_bearer(header: str | None) -> str | None:
 class TokenAuthenticator:
     rechecks_streams = False  # token mode keeps today's streams
 
-    def __init__(self, identities_by_token_hash: Mapping[str, Identity]) -> None:
+    def __init__(
+        self,
+        identities_by_token_hash: Mapping[str, Identity],
+        people: PeopleDirectory | None = None,
+    ) -> None:
         for digest in identities_by_token_hash:
             if len(digest) != 64 or digest != digest.lower():
                 raise ValueError("token entries must be lowercase SHA-256 hex digests")
         self._identities = dict(identities_by_token_hash)
+        # M36: who each user is, for display, from the file's optional names and emails.
+        self.people = people if people is not None else PeopleDirectory({})
 
     @classmethod
     def from_file(cls, path: Path) -> "TokenAuthenticator":
@@ -97,7 +107,7 @@ class TokenAuthenticator:
                 user_id=item["user_id"],
                 roles=frozenset(item.get("roles", [])),
             )
-        return cls(entries)
+        return cls(entries, people_from_entries(data["tokens"]))
 
     def authenticate(self, token: str | None) -> Identity:
         # Looking up the hash of the presented token reveals nothing about any stored secret.
@@ -110,3 +120,35 @@ class TokenAuthenticator:
 
     def recheck(self, who: Identity, token: str | None) -> bool:
         return True
+
+
+def people_from_entries(items: list[dict[str, Any]]) -> PeopleDirectory:
+    """The token file's names and emails, keyed by (tenant, user) (M36 D7). A person with several
+    tokens has several entries; a field given in more than one must agree, and a name must pass
+    the name rule. Either problem stops startup, like any other error in the file."""
+    found: dict[tuple[str, str], dict[str, str]] = {}
+    for item in items:
+        key = (item["tenant_id"], item["user_id"])
+        fields = found.setdefault(key, {})
+        for field in ("name", "email"):
+            if item.get(field) is None:
+                continue
+            value = item[field]
+            if field == "name":
+                checked = check_name(value)
+                if checked.name is None:
+                    raise ValueError(
+                        f"token file: user {key[1]} has a name that can't be used "
+                        f"({checked.problem})"
+                    )
+                value = checked.name
+            elif not isinstance(value, str) or "@" not in value or value != value.strip():
+                raise ValueError(f"token file: user {key[1]} has an email that isn't one")
+            if fields.setdefault(field, value) != value:
+                raise ValueError(f"token file: user {key[1]} has two different {field}s")
+    return PeopleDirectory(
+        {
+            key: Person(key[1], PERSON, fields.get("name"), fields.get("email"))
+            for key, fields in found.items()
+        }
+    )

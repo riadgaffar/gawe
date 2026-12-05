@@ -12,7 +12,14 @@ import { approvalCardModel } from "@/lib/approval-view";
 import { relativeTime } from "@/lib/format";
 import { settingsChange } from "@/lib/settings-view";
 
-export function ApprovalCard({ approval }: { approval: ApprovalView }) {
+// `requestedBy` is the requester as the page labelled them (M36); without it, the user id.
+export function ApprovalCard({
+  approval,
+  requestedBy,
+}: {
+  approval: ApprovalView;
+  requestedBy?: string;
+}) {
   const [state, action] = useActionState<ActionState, FormData>(decide, null);
   const done = Boolean(state?.ok);
   const card = approvalCardModel(approval);
@@ -31,7 +38,7 @@ export function ApprovalCard({ approval }: { approval: ApprovalView }) {
       </p>}
       {change && <SettingsChangeCard change={change} />}
       <p className="muted">
-        Requested by {approval.requested_by} {relativeTime(approval.requested_at)} · expires{" "}
+        Requested by {requestedBy ?? approval.requested_by} {relativeTime(approval.requested_at)} · expires{" "}
         {relativeTime(approval.expires_at)} ·{" "}
         <Link href={`/runs/${encodeURIComponent(approval.run_id)}`}>run</Link> · step {approval.step_id}
       </p>
@@ -96,9 +103,18 @@ export function ApprovalCard({ approval }: { approval: ApprovalView }) {
       <input type="hidden" name="approval_id" value={approval.approval_id} />
       <input type="hidden" name="action_hash" value={approval.action_hash} />
       <label>
-        Comment (optional)
-        <input name="comment" maxLength={2000} disabled={done} />
+        Reason (optional)
+        <input
+          name="comment"
+          maxLength={2000}
+          disabled={done}
+          aria-describedby={`reason-note-${approval.approval_id}`}
+        />
       </label>
+      {/* M34: the reason is shown on the run, so say who will read it before it is written. */}
+      <p className="muted" id={`reason-note-${approval.approval_id}`}>
+        Visible to everyone who can access this run, including authorized API clients.
+      </p>
       <Notice state={state} />
       {!done && (
         <div className="row">

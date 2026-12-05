@@ -52,6 +52,7 @@ from gawe.auth.oidc.machine import (  # noqa: E402
 from gawe.auth.providers import connect, parse_providers  # noqa: E402
 from gawe.auth.roles import DatabaseRoleResolver  # noqa: E402
 from gawe.auth.sessions import SessionPolicy, SessionStore  # noqa: E402
+from gawe.db.people_store import PostgresPeople  # noqa: E402
 from gawe.llm.fake import FakeProvider  # noqa: E402
 from tests.api_bundle import bundle  # noqa: E402
 from tests.contract.conftest import TENANT, pg_engine  # noqa: E402, F401
@@ -143,16 +144,41 @@ def client_token(client: str, scope: str | None = None) -> str:
     return str(response.json()["access_token"])
 
 
-def set_enabled_at_keycloak(user: str, enabled: bool) -> None:
+def admin_headers() -> dict[str, str]:
     # Keycloak 26.8's admin API needs the kc-admin-api scope (and the audience it adds).
-    headers = {"Authorization": f"Bearer {client_token('gawe-live-admin', 'kc-admin-api')}"}
+    return {"Authorization": f"Bearer {client_token('gawe-live-admin', 'kc-admin-api')}"}
+
+
+def keycloak_user(user: str) -> dict[str, Any]:
     found = httpx.get(
-        f"{ADMIN}/users", params={"username": user, "exact": "true"}, headers=headers, timeout=10
+        f"{ADMIN}/users",
+        params={"username": user, "exact": "true"},
+        headers=admin_headers(),
+        timeout=10,
     )
     found.raise_for_status()
     (account,) = found.json()
+    return dict(account)
+
+
+def set_enabled_at_keycloak(user: str, enabled: bool) -> None:
+    account = keycloak_user(user)
     httpx.put(
-        f"{ADMIN}/users/{account['id']}", json={"enabled": enabled}, headers=headers, timeout=10
+        f"{ADMIN}/users/{account['id']}",
+        json={"enabled": enabled},
+        headers=admin_headers(),
+        timeout=10,
+    ).raise_for_status()
+
+
+def set_first_name_at_keycloak(user: str, first_name: str) -> None:
+    """As an admin: the whole user back, with only the first name changed."""
+    account = keycloak_user(user)
+    httpx.put(
+        f"{ADMIN}/users/{account['id']}",
+        json={**account, "firstName": first_name},
+        headers=admin_headers(),
+        timeout=10,
     ).raise_for_status()
 
 
@@ -200,7 +226,14 @@ class Gawe:
             background=InlineBackground(),
         )
         # The real stream bounds: a recheck every 5 seconds, a poll every second.
-        self.http = TestClient(create_app(service=service, authenticator=auth, sign_in=self.flow))
+        self.http = TestClient(
+            create_app(
+                service=service,
+                authenticator=auth,
+                sign_in=self.flow,
+                people=PostgresPeople(engine),  # as gawe.api.main wires it
+            )
+        )
 
     def sign_in(self, browser: httpx.Client, user: str) -> str:
         started = self.http.post("/v1/auth/oidc/start", json={"provider": "keycloak"}).json()
@@ -429,3 +462,94 @@ def test_provider_side_disable_is_recorded(invited: Any, browser: httpx.Client) 
     record("provider_side_disable", outcome)
     print(f"provider-side disable: {outcome}")
     assert "refused" in outcome or "GAWE answered" in outcome
+
+
+# -- M36: names --------------------------------------------------------------------------------
+
+
+def _first_name(user: str) -> str:
+    return str(keycloak_user(user)["firstName"])
+
+
+def test_a_rename_at_keycloak_shows_at_the_next_sign_in(
+    invited: Any, browser: httpx.Client
+) -> None:
+    """M36 D1: the name comes from the ID token at each sign-in; a session already open keeps
+    the name it was shown until the person signs in again."""
+    gawe = Gawe(invited)
+    original = _first_name("bob")
+    full = lambda first: f"{first} {keycloak_user('bob')['lastName']}"  # noqa: E731
+    bob = gawe.sign_in(browser, "bob")
+    me = gawe.http.get("/v1/me", headers=gawe.h(bob)).json()
+    assert (me["name"], me["email"]) == (full(original), EMAILS["bob"])
+    set_first_name_at_keycloak("bob", "Robert")
+    try:
+        renamed = gawe.sign_in(browser, "bob")  # Keycloak's session: no form, a fresh ID token
+        assert gawe.http.get("/v1/me", headers=gawe.h(renamed)).json()["name"] == full("Robert")
+        (shown,) = gawe.http.get(
+            "/v1/people", params={"id": me["user_id"]}, headers=gawe.h(bob)
+        ).json()
+        assert shown["name"] == full("Robert")  # D6: a page shows the current name
+    finally:
+        set_first_name_at_keycloak("bob", original)
+    record("rename_at_next_sign_in", True)
+
+
+def account_console_token(browser: httpx.Client, user: str) -> str:
+    """A person's token from Keycloak's own account console client (public, with PKCE): what
+    their browser holds when they edit their account at Keycloak."""
+    import base64
+    import hashlib
+    import secrets
+
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+    console = f"{ISSUER}/account/"
+    query = {
+        "client_id": "account-console",
+        "redirect_uri": console,
+        "response_type": "code",
+        "scope": "openid",
+        "state": secrets.token_urlsafe(16),
+        "code_challenge": challenge.decode().rstrip("="),
+        "code_challenge_method": "S256",
+    }
+    response = browser.get(f"{ISSUER}/protocol/openid-connect/auth", params=query)
+    if response.status_code == 200:
+        response = browser.post(
+            login_form(response.text),
+            data={"username": user, "password": PASSWORDS[user], "credentialId": ""},
+        )
+    location = response.headers.get("location", "")
+    assert location.startswith(console), f"no code from Keycloak (page {response.status_code})"
+    code = parse_qs(urlsplit(location).query)["code"][0]
+    exchanged = httpx.post(
+        f"{ISSUER}/protocol/openid-connect/token",
+        data={
+            "grant_type": "authorization_code",
+            "client_id": "account-console",
+            "code": code,
+            "redirect_uri": console,
+            "code_verifier": verifier,
+        },
+        timeout=10,
+    )
+    exchanged.raise_for_status()
+    return str(exchanged.json()["access_token"])
+
+
+def test_the_realm_refuses_a_persons_own_name_change(browser: httpx.Client) -> None:
+    """M36 D9: the test realm lets only an admin change a name, so a person can't rename
+    themself through Keycloak's account API (and so in GAWE)."""
+    token = account_console_token(browser, "alice")
+    account = f"{ISSUER}/account"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    own = httpx.get(account, headers=headers, timeout=10)
+    assert own.status_code == 200, own.text  # the token may use the account API at all
+    before = own.json()
+    changed = httpx.post(
+        account, json={**before, "firstName": "Mallory"}, headers=headers, timeout=10
+    )
+    assert _first_name("alice") == before["firstName"]
+    assert changed.status_code == 400, changed.text
+    record("self_rename", {"status": changed.status_code, "answer": changed.json()})

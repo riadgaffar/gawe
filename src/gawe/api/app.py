@@ -56,12 +56,14 @@ from gawe.api.errors import (
     TooManyRequestsError,
     UnauthorizedError,
 )
+from gawe.api.people import MAX_LOOKUP, NoPeople, People
 from gawe.api.schemas import (
     ApprovalView,
     AuditEventView,
     AuditVerificationView,
     HandoffView,
     MeView,
+    PersonView,
     ProposalView,
     ReviewItemView,
     RunView,
@@ -176,6 +178,7 @@ def create_app(
     recheck_interval: float = 5.0,
     recheck_timeout: float = 2.0,
     clock: Callable[[], datetime] = _utc_now,
+    people: People | None = None,
 ) -> FastAPI:
     """With `maintenance_interval`, the service's maintenance runner ticks on that schedule
     for the app's lifetime (first tick at startup), independent of requests. `demo` (M29) is
@@ -184,7 +187,11 @@ def create_app(
     M32: `sign_in` (OIDC mode) serves the auth routes, which are not found without it. When the
     authenticator rechecks streams, an open stream checks its caller every `recheck_interval`
     seconds and ends with `signed_out` when that fails, errors or takes over `recheck_timeout`;
-    before each batch it compares `clock()` with the caller's end time."""
+    before each batch it compares `clock()` with the caller's end time.
+
+    M36: `people` answers `GET /v1/people` and the names on `GET /v1/me`. Without it, nobody is
+    known and the UI shows user ids."""
+    directory: People = people if people is not None else NoPeople()
     failures = throttle if throttle is not None else FailureThrottle()
     runner = service.maintenance_runner
     if maintenance_interval is not None and runner is None:
@@ -319,7 +326,27 @@ def create_app(
 
     @app.get("/v1/me")
     def me(who: Identity = Depends(identity)) -> MeView:
-        return MeView(user_id=who.user_id, tenant_id=who.tenant_id, roles=tuple(sorted(who.roles)))
+        found = directory.lookup(who.tenant_id, [who.user_id])
+        return MeView(
+            user_id=who.user_id,
+            tenant_id=who.tenant_id,
+            roles=tuple(sorted(who.roles)),
+            name=found[0].name if found else None,
+            email=found[0].email if found else None,
+        )
+
+    @app.get("/v1/people")
+    def people_lookup(
+        id: list[str] = Query(default=[]),  # noqa: A002 - the query parameter's name
+        who: Identity = Depends(identity),
+    ) -> list[PersonView]:
+        # M36 D5: people only (not in SERVICE_ROUTES); the caller's tenant is the boundary.
+        if len(id) > MAX_LOOKUP:
+            raise BadRequestError(f"at most {MAX_LOOKUP} ids at a time")
+        return [
+            PersonView(user_id=p.user_id, kind=p.kind, name=p.name, email=p.email)
+            for p in directory.lookup(who.tenant_id, id)
+        ]
 
     @app.get("/v1/tools")
     def tools(who: Identity = Depends(identity)) -> list[ToolView]:

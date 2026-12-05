@@ -51,8 +51,10 @@ ROUTES = {
     # M32: sign-in; not found in token mode. They write sign-in requests and sessions only.
     ("GET", "/v1/auth/providers"),
     ("POST", "/v1/auth/oidc/start"),  # stores one sign-in request
-    ("POST", "/v1/auth/oidc/finish"),  # links an invite, opens a session
+    ("POST", "/v1/auth/oidc/finish"),  # links an invite, stores the name (M36), opens a session
     ("POST", "/v1/auth/signout"),  # revokes the caller's session
+    # M36: reads people's names and invite emails for display; changes nothing.
+    ("GET", "/v1/people"),
 }
 
 

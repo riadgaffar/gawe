@@ -18,7 +18,7 @@ refused self-approval is exactly the sort of event an audit reader wants to see.
 
 import hmac
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -136,6 +136,11 @@ class ApprovalStore(Protocol):
 
     def for_step(self, run_id: str, step_id: str) -> list[ApprovalRecord]: ...
 
+    def for_run(self, run_id: str) -> list[ApprovalRecord]:
+        """Every approval of the run's steps, ordered by step id then request time (M34). Grouped
+        by step, the same records `for_step` returns for each step."""
+        ...
+
     def open_approvals(self) -> list[ApprovalRecord]: ...
 
     def latest_approved(
@@ -192,6 +197,11 @@ class InMemoryApprovalStore:
     def for_step(self, run_id: str, step_id: str) -> list[ApprovalRecord]:
         with self._lock:
             return [r for r in self._records.values() if (r.run_id, r.step_id) == (run_id, step_id)]
+
+    def for_run(self, run_id: str) -> list[ApprovalRecord]:
+        with self._lock:
+            found = [r for r in self._records.values() if r.run_id == run_id]
+        return sorted(found, key=lambda r: (r.step_id, r.requested_at))
 
     def open_approvals(self) -> list[ApprovalRecord]:
         with self._lock:
@@ -267,6 +277,24 @@ def _utc_now() -> datetime:
 
 def _same(a: str, b: str) -> bool:
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def latest_request(records: Sequence[ApprovalRecord], action_hash: str) -> ApprovalRecord | None:
+    """The latest request for exactly this action among a step's approvals, decided or not."""
+    matching = [r for r in records if _same(r.action_hash, action_hash)]
+    return max(matching, key=lambda r: r.requested_at) if matching else None
+
+
+def step_decision(
+    records: Sequence[ApprovalRecord], action_hash: str | None
+) -> ApprovalRecord | None:
+    """The decision that counts for a step now (M34): its latest request for the step's current
+    action, if decided. An older request, even for the same action, never counts once a newer one
+    is open, and a superseded snapshot (another hash) never counts."""
+    if action_hash is None:
+        return None
+    latest = latest_request(records, action_hash)
+    return latest if latest is not None and latest.decision is not None else None
 
 
 class ApprovalService:
@@ -432,12 +460,9 @@ class ApprovalService:
     def state_for(self, *, run_id: str, step_id: str, action_hash: str) -> ApprovalStatus:
         """Where the approval for exactly this action stands (latest request for that hash)."""
         now = self._clock()
-        matching = [
-            r for r in self._store.for_step(run_id, step_id) if _same(r.action_hash, action_hash)
-        ]
-        if not matching:
+        latest = latest_request(self._store.for_step(run_id, step_id), action_hash)
+        if latest is None:
             return ApprovalStatus("none")
-        latest = max(matching, key=lambda r: r.requested_at)
         if latest.decision == "approved":
             return ApprovalStatus("approved", latest)
         if latest.decision == "rejected":

@@ -11,11 +11,20 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, text
 
+from gawe.auth.names import check_name
 from gawe.auth.sessions import revoke_user_sessions, utc_now
 
 
 class AdminError(Exception):
     """The command can't be done as asked; nothing was changed."""
+
+
+def _checked_name(raw: str) -> str:
+    """The name as stored and shown (M36 D2), or an error naming the rule it broke."""
+    checked = check_name(raw)
+    if checked.name is None:
+        raise AdminError(f"that name can't be used ({checked.problem})")
+    return checked.name
 
 
 @dataclass(frozen=True)
@@ -142,6 +151,8 @@ def invite(
     """Invites a person by email, or re-invites an unlinked one. Returns their user id."""
     if "@" not in email or email != email.strip():
         raise AdminError(f"{email!r} is not an email address")
+    if display_name is not None:
+        display_name = _checked_name(display_name)
     with engine.begin() as conn:
         tenant_id = resolve_tenant(conn, tenant)
         person = _person(conn, tenant_id, email, lock=True)
@@ -258,6 +269,7 @@ def add_service(
     """Registers a script: a service user (no email) linked to (issuer, subject) with its client."""
     if not client_id or not subject or not issuer:
         raise AdminError("a service needs its issuer, subject and client id")
+    display_name = _checked_name(display_name)
     with engine.begin() as conn:
         tenant_id = resolve_tenant(conn, tenant)
         user_id = str(

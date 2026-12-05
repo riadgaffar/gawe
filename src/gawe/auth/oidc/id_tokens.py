@@ -12,6 +12,7 @@ import hmac
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from gawe.auth.names import check_name
 from gawe.auth.oidc.errors import TokenRejected
 from gawe.auth.oidc.keys import KeyCache
 from gawe.auth.oidc.verify import (
@@ -48,6 +49,11 @@ class IdTokenClaims:
     subject: str
     email: str | None
     email_verified: bool
+    # M36: the person's name for display, when the provider put a usable one in the ID token.
+    # `name_problem` is the reason code when a `name` claim was present but refused; both are None
+    # when there was no `name` claim.
+    name: str | None = None
+    name_problem: str | None = None
 
 
 def check_id_token(
@@ -76,12 +82,15 @@ def check_id_token(
     ):
         raise TokenRejected("nonce")
     email = claims.get("email")
+    named = check_name(claims["name"]) if "name" in claims else None
     return IdTokenClaims(
         issuer=expected.issuer,
         subject=subject,
         email=email if isinstance(email, str) and email else None,
         # Only the JSON value true counts; "true" as a string does not.
         email_verified=claims.get("email_verified") is True,
+        name=named.name if named else None,
+        name_problem=named.problem if named else None,
     )
 
 

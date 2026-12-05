@@ -38,6 +38,18 @@ export type StepView = {
   handoff?: HandoffMarkView | null;
   // M22: conditions read just before sending, which the target can't enforce.
   checked_not_enforced?: string[];
+  // M34: the decision that counts now on this step's approval.
+  decision?: DecisionView | null;
+};
+
+// M34: who decided a step's approval, when and why. A person's reason is `comment`; a closure by
+// GAWE (`decided_by` "gawe.system") has a code in `closed_because` and never a comment.
+export type DecisionView = {
+  outcome: "approved" | "rejected";
+  decided_by: string;
+  decided_at: string;
+  comment: string | null;
+  closed_because: string | null;
 };
 
 // A prepare-only step (M20): the role that may mark it, and what the person said.
@@ -84,6 +96,7 @@ export type ApprovalView = {
   expires_at: string;
   decision: string | null;
   decided_by: string | null;
+  comment?: string | null; // M34: the approver's reason, once decided
   typed_fields: TypedFieldView[];
   free_text_fields: FreeTextFieldView[];
   difference: DifferenceView;
@@ -182,7 +195,23 @@ export type AuditVerificationView = {
   anchor?: AnchorView | null;
 };
 
-export type MeView = { user_id: string; tenant_id: string; roles: string[] };
+export type MeView = {
+  user_id: string;
+  tenant_id: string;
+  roles: string[];
+  // M36: for display, when known; older APIs leave them out.
+  name?: string | null;
+  email?: string | null;
+};
+
+// M36: who a user id is, for display. The current name and the address the person was invited
+// with (it may be stale); the user id is what the record keeps.
+export type PersonView = {
+  user_id: string;
+  kind: "person" | "service";
+  name: string | null;
+  email: string | null;
+};
 
 // IT access names a ticket (`source_id`) instead of sending a document; the server reads it.
 export type StartRunInput = {

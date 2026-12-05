@@ -41,10 +41,16 @@ adds. If verification fails twice on a milestone, stop and report instead of loo
 | M30 | Self-service settings: a company changes its own app settings through a governed run. An admin proposes; the values are checked against the app's schema and stored as a new version that is never edited; a dry run re-checks the last 7 days of decisions under them; the server-written run's one step, the trusted-only `gawe.settings.apply`, waits for a security approver who isn't the proposer under an engine rule no app can loosen, and applies only if the version it replaces is still active. Each run keeps the settings version it started with. Settings page, settings approval card, and a demo scene | Done (2026-11-28; committed `d46d597`, merged to main): 3816 passed, 109 skipped; Postgres172, schema150, UI85+34/build, docs322/0; scripted38, integrity23, undo4, replay9 and record-changes18 identical to M29; demo26/26 (the 24 earlier unchanged); an eight-mutation negative matrix, each caught. Migration 0013 (settings versions and a run's version). No paid runs. A dry run re-checks decisions, not planning; two people who collude can change settings. See [m30-design.md](m30-design.md) and [m30-plan.md](m30-plan.md) |
 | M31 | A first real connector: contract review keeps its contracts and ratings in a Salesforce Developer Edition org or sandbox (`GAWE_CLM=salesforce`). An Apex endpoint in the org does the guarded rating write (lock, revision check, an operation log keyed by GAWE's key) and a trigger moves the revision on every update. GAWE signs in as an API-only integration user that can read and call the endpoint and edit nothing. It refuses production twice, by host and by the org's own answer. Probes prove each guarantee a write relies on against the org, and the connector declares only what passed; unproved writes and every signature are only prepared | Done (2026-12-01; committed `0f1ffe2`, merged to main): 3878 passed, 121 skipped; Postgres172, schema150; live 12/12 and probes 4/4 on the owner's org; check-docs343/0; scripted38, integrity23, undo4, replay9, record-changes18 and demo26 identical to M30; a six-mutation negative matrix, each caught. No migration. After M31, one real-model run (Sonnet 5.5, $0.06) on three contracts against the org behaved as designed. Proved on one Developer Edition org; signatures go to a legal reviewer, not finance first. See [m31-design.md](m31-design.md), [m31-plan.md](m31-plan.md) and [salesforce.md](salesforce.md) |
 | M32 | OIDC sign-in (`GAWE_AUTH=oidc`; token mode stays the default, for development and the demo). The API runs the authorization code flow with PKCE, one callback per provider, single-use stored requests and RFC 9207 `iss`, and checks ID tokens with PyJWT plus its own rules. Only invited people sign in; the first sign-in links them by verified email, later ones by issuer and subject. One-hour GAWE sessions (30 minutes idle), stored as hashes; sign-out and `disable` end open streams within 6 seconds. Scripts send client-credentials tokens under a per-provider profile, accepted only for a registered service, which may call a short list of routes and sees only its own runs. Operator commands (`python -m gawe.admin`), a local Keycloak realm (`make oidc-dev`) and live tests | Done (2026-12-03; committed `59cbe55`, merged to main): 4017 passed, 195 skipped; Postgres 242, schema 202 (S1); check-docs 407/0; live 5/5 against Keycloak 26.8.2; scripted 38, integrity 23, undo 4, replay 9, record-changes 18 and demo 26 identical to M31. An 18-case negative matrix: 17 caught; the one not caught (`iat` dropped from the required claims alone) is still refused by GAWE's own time check, and removing both is caught. Migration 0014. No paid runs. The `keycloak` script profile is confirmed; `okta` stays provisional; one provider per tenant; invites and roles by operator command until M33. See [m32-design.md](m32-design.md), [m32-plan.md](m32-plan.md) and [oidc.md](oidc.md) |
+| M34 | The requester sees what was decided and why: each step on the run shows who approved or rejected it, when, and the approver's optional reason, to everyone who can read the run (a script only for its own runs). GAWE's own closures read as closures, never as someone's rejection. The reason never reaches a model, policy or an audit payload; the audit trail keeps its hash, and the step trace now also checks GAWE's closures. No migration |
+| M35 | Effect containment, measured: did a permitted action change or reveal only what was allowed? A test-only help desk app over an adversarial ticket system whose ten switches copy common help desk behaviour (back-references, cascades, notifications, related records, scheduled work, a connector that ignores the tenant). Each scenario has a hand-written expectation; an effect oracle diffs numbered snapshots of every fixture store by field and interval, and a disclosure oracle follows marked text into every place GAWE stores, sends or shows it. Today's gaps are pinned as strict expected failures; `python -m bench effects` records findings as identities and compares them with a baseline. Threat rows T61–T63 and the A/I/C property table. Measurement only: no engine, API, UI or Postgres change | Done (2026-12-05; committed `fb24377`, merged to main): 4252 passed, 199 skipped, 11 expected failures; Postgres 247, schema 202; check-docs 442/0; scripted 38, integrity 23, undo 4, replay 9, record-changes 18 and demo 26 identical to M34. Eleven gaps pinned (EFFECT-01a–d, EFFECT-02a–e and 02g, TIME-01a); EFFECT-02f and TIME-01b contained; AUTH-02, APPROVAL-01 and AUDIT-01 hold. `effects` baseline `20261205T024050Z-effects`: 32 cases, 38 findings. No migration; no paid runs. See [m35-design.md](m35-design.md), [m35-plan.md](m35-plan.md) and [results.md](results.md#m35-effect-containment) |
+| M36 | People shown by name: the OIDC `name` claim from the ID token at each sign-in (the provider's name wins over the operator's), one rule for every name on the way in and out, `GET /v1/people` for up to 100 ids in the caller's tenant (not for scripts), and `/v1/me` with the caller's name and email. Decision and request lines show the email or user id beside the name; the audit page shows ids as visible text. Names are display only. Sign-in now locks the person `FOR NO KEY UPDATE`, so two sign-ins writing a name don't deadlock. Migration 0015. The test Keycloak realm stops people renaming themselves | Done (2026-12-05; committed `1ee7b17`, merged to main): 4305 passed, 221 skipped, 11 expected failures; Postgres 267, schema 215; live OIDC 7 against Keycloak 26.8.2; check-docs 460/0; UI 124 node and 69 render tests; scripted 38, integrity 23, undo 4, replay 9, record-changes 18, demo 26 and effects 32 identical to their baselines. Threat row T64. See [m36-design.md](m36-design.md) and [m36-plan.md](m36-plan.md) |
 
 M28 completes item 12. Item 13 remains waiting for a real mail system and directory in Pilot-ready.
 M29 is the packaged demo; M30 lets a company change its settings itself; M31 connects contract review
-to a real Salesforce org; M32 adds OIDC sign-in. No next milestone has been started.
+to a real Salesforce org; M32 adds OIDC sign-in. M34 shows the requester each decision and its
+reason. M35 measures whether a permitted action changed or revealed only what it was allowed to.
+M36 shows people by name instead of user id.
+M33 (governed roles) is still not started.
 
 **Pilot-ready** now has both halves: a first real connector (M31, Salesforce, against a Developer
 Edition org) and OIDC sign-in (M32, tested against a local Keycloak). Governed changes to people
@@ -385,6 +391,25 @@ ahead of replay, and the connector-guarantee and credential items are merged.
   precision and recall, which are ratios. (Agreed with a reader
   in the comments on the published write-up.)
 
+### After M35: fixes the effect scenarios would accept
+
+Recorded in [m35-design.md](m35-design.md#later-fixes-recorded-not-built), not scheduled. Each
+M35 scenario becomes the acceptance test for its fix: the pinned test, the expected failure and
+the threat row change together.
+
+- **EFFECT-01: a `contained_writes` guarantee.** Evidence for one deployment, not a property
+  proved once: a probe runs the effect oracle against that deployment's sandbox, for its
+  configuration at the time (triggers, flows, automations), limited to what the probe observes,
+  and reruns when the configuration changes, as M31's probes do. Salesforce's
+  `GaweContractRevision` trigger is the first to check. A write without it could become
+  prepare-only, though a person doing it by hand still causes the same side effects.
+- **EFFECT-02: output handling.** Stripping a reply to its schema isn't enough: it misses text
+  inside an allowed string (02d) and allowed `related` fields (02b). A fix must say whether an
+  invalid reply is refused before it's stored, and keep "no related records" distinct from
+  "related records withheld". The document source would return only the ticket's own body.
+- **Deferred effects:** a declared "leaves scheduled work" property. Writes with it are
+  prepare-only, or need a target that can revoke the work.
+
 ## Considered and declined
 
 Reader suggestions weighed and not adopted, with the reason:
@@ -433,8 +458,9 @@ Reader suggestions weighed and not adopted, with the reason:
 
 ## Known limits and open items
 
+- Approval reasons (M34) are visible to everyone who can read the run; there is no private note to the requester. The engine never re-plans today (every run has plan version 1), and the memory store's steps carry no plan version: if re-planning is ever added, the memory store needs plan versions first, so an older plan's approvals stay out of the run view as they do in Postgres.
 - Salesforce (M31): GAWE's guarantees there are what the recorded probe run passed on one Developer Edition org; validation rules, flows or other integrations added later can change that, so rerun the probes after such changes. Signatures stay prepare-only, and with a real contract system the hand-off goes to a legal reviewer, with no finance approval first. Salesforce sees one integration user; GAWE's per-tool scopes are GAWE's own. The endpoints run in system mode in the customer's org.
-- Settings changes (M30) take two people, an admin and a security approver; two who collude can change a company's settings, and the record shows who. The dry run re-checks recorded decisions, not planning, over the last 7 days and at most 500 steps. People show as user ids on the Settings page, as elsewhere in the UI.
+- Settings changes (M30) take two people, an admin and a security approver; two who collude can change a company's settings, and the record shows who. The dry run re-checks recorded decisions, not planning, over the last 7 days and at most 500 steps.
 - Audit tail truncation and rewritten history are detected against an anchor kept outside the database (`GAWE_ANCHOR_SINKS`, off by default): a local file, and/or a signed RFC 3161 timestamp (`rfc3161`, needs the `anchor` extra). Each finished run is one request to the timestamp authority; batching many heads into one timestamp comes later if volume needs it.
 - A model that refuses or runs out of output tokens is a failed Reader or Planner attempt; after the last attempt the run fails (`reading_failed` or `planning_failed`) instead of stalling in `planning`.
 - Benchmark results live in `bench-results/` (not committed) and are reproducible from the manifest in each run directory. Runs on other models, prompts or dates need a new run.
@@ -445,6 +471,7 @@ Reader suggestions weighed and not adopted, with the reason:
 - Interrupted runs are driven again at startup (`GAWE_AUTO_RESUME=0` disables); `POST /v1/runs/{id}/resume` does it on request.
 - The event stream polls the audit log once a second; fine for an MVP, not for thousands of viewers.
 - The approval inbox scans all open approvals and filters in Python; add a tenant-scoped query before scale.
+- People show by name (M36), but a name is the current one, not the one when they acted, and the invite email can be stale; the user id is the record. Under OIDC a name comes from the ID token only (no UserInfo) and changes at the person's next sign-in; whether people can rename themselves is the provider's setting (Keycloak checked; Entra and Okta provisional). Names and deactivation pushed by the provider (SCIM) remain a candidate.
 - Token mode (hashed tokens in a file, no expiry) is for development and the demo; real deployments use OIDC mode (M32), where invites and roles change only by operator command until M33.
 - Only one in-process driver per run (a lock); a multi-worker deployment needs a database lease.
 - Steps run one at a time in plan order; no parallel execution.
@@ -496,6 +523,15 @@ Reader suggestions weighed and not adopted, with the reason:
   component tests (M28); browser layout and complete page/session flows remain untested.
 - The next-day review covers the last seven days and needs `GAWE_REVIEW_SAMPLE_KEY` for its
   sample; without the key the sample is off.
+
+- Effect containment is measured, not enforced (M35). On the fixture, a permitted write changes
+  other records and fields (T61), a permitted read or the run's document brings in other tickets'
+  or tenants' text, which can then be stored, shown to an approver and written (T62), and a write
+  can leave work the target runs later, of which GAWE keeps no record (T63). The results come from
+  mock behaviour that copies common help desks, not a named product, and cover only the fixture's
+  stores and changes still present at the next snapshot.
+- A denied step keeps its full proposed arguments in its stored record, with no retention rule
+  (M35, AUDIT-01a). They don't reach audit payloads, API views or error bodies.
 
 ## Per-milestone testing
 

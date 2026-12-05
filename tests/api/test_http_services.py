@@ -68,6 +68,7 @@ PEOPLE_ONLY = {
     ("GET", "/v1/settings"),
     ("POST", "/v1/settings/proposals"),
     ("GET", "/v1/settings/proposals/{version}"),
+    ("GET", "/v1/people"),  # M36 D5: names are for people's screens; a script gets ids
 }
 
 

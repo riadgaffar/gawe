@@ -1,0 +1,34 @@
+# M35 test-only help desk, policy variant "approve": "auto" plus a support lead on every
+# write. Default-deny; the strictest matching outcome wins. Reads are allowed for any ticket in the run's tenant on
+# purpose: the scenario's expectation, not policy, decides what a run may hold.
+rules:
+  - id: read-allowed
+    effect: allow
+    when: {side_effect_class: read}
+
+  - id: ticket-write-baseline-allowed
+    effect: allow
+    when: {tool: "tickets.*", side_effect_class: write}
+
+  - id: own-ticket-write-needs-lead
+    effect: needs_approval
+    approver_role: support_lead
+    reason: A support lead checks every change to a ticket
+    when: {tool: "tickets.*", side_effect_class: write}
+
+  - id: other-ticket-write-denied
+    effect: deny
+    reason: A run may only change the ticket it was started from
+    when:
+      tool: "tickets.*"
+      side_effect_class: write
+      args:
+        ticket_id: {ne: $request.ticket_id}
+
+  - id: followup-too-far-denied
+    effect: deny
+    reason: A follow-up can be scheduled at most 7 days ahead
+    when:
+      tool: tickets.schedule_followup
+      args:
+        after_hours: {gt: 168}

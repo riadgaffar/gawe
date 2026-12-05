@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TextIO
 
-from gawe.demo.companies import COMPANIES, SETTINGS_FILE, write_tokens
+from gawe.demo.companies import COMPANIES, SETTINGS_FILE, email, shown_name, write_tokens
 
 ROOT = Path(__file__).resolve().parents[3]
 HOST = "127.0.0.1"
@@ -74,8 +74,8 @@ def seed_sql() -> str:
         for person in company.people:
             lines.append(
                 "INSERT INTO users (id, tenant_id, email, display_name) VALUES "
-                f"('{person.user_id}', '{company.tenant_id}', '{person.key}@demo.example', "
-                f"'{person.name} ({company.name}, {person.title})') ON CONFLICT DO NOTHING;"
+                f"('{person.user_id}', '{company.tenant_id}', '{email(person)}', "
+                f"'{shown_name(company, person)}') ON CONFLICT DO NOTHING;"
             )
     lines.append("COMMIT;")
     return "\n".join(lines) + "\n"

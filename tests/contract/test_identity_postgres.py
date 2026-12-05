@@ -524,3 +524,179 @@ def test_disable_racing_sign_ins_never_leaves_a_working_session(
         signed = results[0]
         if not isinstance(signed, BaseException):
             assert sessions.check(signed.session_token) is None
+
+
+# -- names (M36) ----------------------------------------------------------------------------
+
+
+def name_of(engine: Any, user_id: str) -> Any:
+    with engine.connect() as conn:
+        return conn.execute(
+            text("SELECT display_name FROM users WHERE id = CAST(:u AS uuid)"), {"u": user_id}
+        ).scalar_one()
+
+
+def row_version(engine: Any, user_id: str) -> str:
+    with engine.connect() as conn:
+        return str(
+            conn.execute(
+                text("SELECT xmin::text FROM users WHERE id = CAST(:u AS uuid)"), {"u": user_id}
+            ).scalar_one()
+        )
+
+
+def linked(engine: Any, sessions: SessionStore, name: str | None = None) -> tuple[str, str, str]:
+    email, user = invited(engine)
+    subject = unique("s")
+    sign_in(engine, sessions, email, subject, name=name)
+    return email, user, subject
+
+
+def test_a_first_sign_in_stores_the_name(engine: Any, sessions: SessionStore) -> None:
+    _, user, _ = linked(engine, sessions, name="Ann Example")
+    assert name_of(engine, user) == "Ann Example"
+
+
+def test_a_later_sign_in_replaces_the_name(engine: Any, sessions: SessionStore) -> None:
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    sign_in(engine, sessions, email, subject, name="Ann Married-Name")
+    assert name_of(engine, user) == "Ann Married-Name"
+
+
+def test_the_same_name_writes_nothing(engine: Any, sessions: SessionStore) -> None:
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    before = row_version(engine, user)
+    sign_in(engine, sessions, email, subject, name="Ann Example")
+    assert row_version(engine, user) == before
+
+
+def test_no_usable_name_keeps_the_operators_name(engine: Any, sessions: SessionStore) -> None:
+    # The flow passes None both when the claim is absent and when the rule refused it.
+    email = f"{unique('p')}@example.test"
+    user = commands.invite(engine, TENANT, email, display_name="Ann (from the operator)")
+    subject = unique("s")
+    sign_in(engine, sessions, email, subject, name=None)
+    sign_in(engine, sessions, email, subject)
+    assert name_of(engine, user) == "Ann (from the operator)"
+
+
+def test_a_disabled_persons_refused_sign_in_leaves_the_name(
+    engine: Any, sessions: SessionStore
+) -> None:
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    commands.disable(engine, TENANT, email)
+    refused("not_active", sign_in, engine, sessions, email, subject, name="Someone Else")
+    assert name_of(engine, user) == "Ann Example"
+
+
+def test_a_persons_sign_in_never_touches_a_services_name(
+    engine: Any, sessions: SessionStore
+) -> None:
+    subject = unique("svc")
+    service = commands.add_service(
+        engine, TENANT, issuer=ISSUER, subject=subject, client_id="c", display_name="Nightly bot"
+    )
+    refused("not_a_person", sign_in, engine, sessions, "bot@example.test", subject, name="Bob")
+    assert name_of(engine, service) == "Nightly bot"
+
+
+def test_a_sign_in_waits_for_another_holding_the_person_instead_of_deadlocking(
+    engine: Any, sessions: SessionStore
+) -> None:
+    # The holder plays a sign-in that has locked the person as M32 did (FOR SHARE) and is about to
+    # write the name. With FOR SHARE in the sign-in too, both would hold the row and then both
+    # try to write it: Postgres would end one as a deadlock. With FOR NO KEY UPDATE, the sign-in
+    # waits until the holder commits, then writes its own name.
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(text("SELECT 1 FROM users WHERE id = CAST(:u AS uuid) FOR SHARE"), {"u": user})
+    result: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: result.append(_attempt_named(engine, sessions, email, subject, "Ann Second"))
+    )
+    worker.start()
+    wait_for_lock_wait(engine)
+    holder.execute(
+        text("UPDATE users SET display_name = 'Ann First' WHERE id = CAST(:u AS uuid)"),
+        {"u": user},
+    )
+    tx.commit()
+    holder.close()
+    worker.join()
+    assert not isinstance(result[0], BaseException), result
+    assert name_of(engine, user) == "Ann Second"
+
+
+def test_two_sign_ins_of_one_person_with_new_names_both_succeed(
+    engine: Any, sessions: SessionStore
+) -> None:
+    for _ in range(8):
+        email, user, subject = linked(engine, sessions, name="Ann Example")
+        names = ["Ann One", "Ann Two"]
+        results = race(
+            2,
+            lambda n: _attempt_named(engine, sessions, email, subject, names[n]),  # noqa: B023 - race() runs it now
+        )
+        assert all(not isinstance(r, BaseException) for r in results), results
+        assert all(sessions.check(r.session_token) for r in results)
+        assert name_of(engine, user) in names
+
+
+def test_disable_committing_first_leaves_the_name_of_a_waiting_sign_in(
+    engine: Any, sessions: SessionStore
+) -> None:
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(
+        text("UPDATE users SET status = 'disabled' WHERE id = CAST(:u AS uuid)"), {"u": user}
+    )
+    result: list[Any] = []
+    worker = threading.Thread(
+        target=lambda: result.append(
+            _attempt_named(engine, sessions, email, subject, "Someone Else")
+        )
+    )
+    worker.start()
+    wait_for_lock_wait(engine)
+    tx.commit()
+    holder.close()
+    worker.join()
+    assert isinstance(result[0], SignInRefused) and result[0].code == "not_active", result
+    assert name_of(engine, user) == "Ann Example"
+
+
+def test_a_sign_in_committing_first_keeps_its_name_and_loses_its_session_to_disable(
+    engine: Any, sessions: SessionStore
+) -> None:
+    email, user, subject = linked(engine, sessions, name="Ann Example")
+    token = sign_in(engine, sessions, email, subject, name="Ann Renamed").session_token
+    commands.disable(engine, TENANT, email)
+    assert sessions.check(token) is None
+    assert name_of(engine, user) == "Ann Renamed"
+
+
+def _attempt_named(engine: Any, sessions: SessionStore, email: str, subject: str, name: str) -> Any:
+    try:
+        return sign_in(engine, sessions, email, subject, name=name)
+    except BaseException as exc:  # noqa: BLE001
+        return exc
+
+
+def test_operator_names_follow_the_rule(engine: Any) -> None:
+    email = f"{unique('p')}@example.test"
+    user = commands.invite(engine, TENANT, email, display_name="  Ann   Example ")
+    assert name_of(engine, user) == "Ann Example"
+    for bad in ("Ann‮X", "", "a" * 101, "Ann\nExample"):
+        with pytest.raises(commands.AdminError, match="that name can't be used"):
+            commands.invite(engine, TENANT, f"{unique('p')}@example.test", display_name=bad)
+        with pytest.raises(commands.AdminError, match="that name can't be used"):
+            commands.add_service(
+                engine,
+                TENANT,
+                issuer=ISSUER,
+                subject=unique("svc"),
+                client_id="c",
+                display_name=bad,
+            )

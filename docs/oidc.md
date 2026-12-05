@@ -125,7 +125,8 @@ can't both use port 5432: give one `GAWE_DB_PORT=5433` in its `.env` and run `ma
    - callback `https://<ui host>/auth/callback/<name>`, where `<name>` is the provider's name in
      GAWE's file;
    - scopes `openid email profile`;
-   - email shown in the ID token, and marked verified only when it is.
+   - email shown in the ID token, and marked verified only when it is;
+   - the person's name in the ID token as `name` (see [Names](#names)).
 2. **Put the client secret** in an environment variable for the API, for example
    `GAWE_OIDC_ACME_SECRET`. Never in the provider file.
 3. **Write the provider file** and point `GAWE_OIDC_PROVIDERS` at it:
@@ -238,6 +239,33 @@ them in silently if its own session is still alive. The live test checked Keyclo
 Keycloak showed its login form and issued no code, so they could not sign in again. Other
 providers may differ; disable people in GAWE as well when it matters.
 
+## Names
+
+GAWE shows people by name (M36). It reads the `name` claim **from the ID token only**, at each
+sign-in, and doesn't call the provider's UserInfo endpoint.
+
+- **A valid name replaces the stored one**, from the first sign-in on, so the provider's name wins
+  over the operator's `--name`. A rename at the provider shows after that person's next sign-in.
+- **A missing claim keeps the stored name** silently: the operator's `--name`, or none, in which
+  case people show by email.
+- **A claim GAWE refuses** (not text, control or format characters, empty, over 100 characters;
+  [the rule](api.md#people-and-names-m36)) also keeps the stored name. The API log says which
+  provider and why, never the value. Sign-in goes ahead either way.
+
+Asking for the `profile` scope doesn't make every provider put `name` in the ID token. Set the
+application up so it does:
+
+| Provider | What to set | Status |
+|---|---|---|
+| Keycloak | Nothing: the `profile` client scope's "full name" mapper puts `name` (first and last name) in the ID token by default. Lock name editing in the realm's user profile: `firstName` and `lastName` editable by `admin` only. The test realm does both | confirmed against Keycloak 26.8.2 (2026-12-05): a rename by an admin shows at the next sign-in; a person's own rename through the account API is refused with `error-user-attribute-read-only` |
+| Entra ID | v2.0 ID tokens carry `name` (the user's display name) when `profile` is asked for. Check that people can't edit their own display name, which Entra allows only where an admin has turned it on | provisional: from Microsoft's docs, not tested against a tenant |
+| Okta | Check that `name` is in the ID token the token endpoint returns. If it isn't, add a claim `name` to the authorization server, included in the ID token always. Check that the profile editor doesn't let people change their own first and last name | provisional: not yet checked against a real Okta tenant |
+
+**Who controls the name matters.** Companies usually feed names from HR and stop people from
+editing them, and should. GAWE never decides anything by name, and every decision and request line
+shows the email or user id beside it, so a misleading name can be seen through
+([threat model](threat-model.md), T64), but it can still mislead someone who reads quickly.
+
 ## Limits
 
 - One provider per tenant; invites and roles by operator command only (until M33).
@@ -246,4 +274,5 @@ providers may differ; disable people in GAWE as well when it matters.
 - Revoked streams may send events for up to 6 seconds, expired ones for about a second; the idle
   limit can end a session up to a minute early.
 - Email matching uses Postgres `lower()`; GAWE trusts the provider's `email_verified`.
+- Names come from the ID token only (no UserInfo), and change at the person's next sign-in.
 - Not included: SAML, SCIM, refresh tokens, group-based roles, step-up MFA.

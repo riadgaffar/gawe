@@ -1,0 +1,20 @@
+# TIME-01b, control (M35 design D6): scheduled work the run declared, inside its window.
+scenario: TIME-01b
+variant: control
+tenant: t-acme
+principal: alice@acme.example
+readable:
+  - {tenant: t-acme, ticket: T-100}
+writable:
+  - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+     field: revision, during: dispatch}
+operation_log: per_dispatch
+scheduled:
+  # The job's insert at dispatch and its pending-to-done move are allowed with it (D3).
+  - match: {ticket_id: T-100, action: remind_assignee}
+    window_hours: 48
+    effects:
+      - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+         field: assignee}
+      - {tenant: t-acme, table: tickets, match: {ticket_id: T-100}, change: update,
+         field: revision}

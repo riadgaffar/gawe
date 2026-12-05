@@ -43,6 +43,7 @@ from gawe.api.schemas import (
     AuditVerificationView,
     ChangeView,
     CheckView,
+    DecisionView,
     DifferenceView,
     EventsPage,
     FreeTextFieldView,
@@ -64,6 +65,7 @@ from gawe.api.settings_runs import SettingsChanges
 from gawe.api.undo import UndoRefused, UndoRuns
 from gawe.core.anchor import Anchorer
 from gawe.core.approvals import (
+    SYSTEM_ACTOR,
     ActionHashMismatchError,
     ApprovalAlreadyDecidedError,
     ApprovalExpiredError,
@@ -75,6 +77,7 @@ from gawe.core.approvals import (
     Decision,
     Principal,
     SeparationOfDutiesError,
+    step_decision,
 )
 from gawe.core.audit import AnchorPoint, AuditLog
 from gawe.core.fields import FREE_TEXT_LABEL, difference, fields, length
@@ -750,6 +753,9 @@ class ApiService:
     def _run_view(self, run: RunRecord) -> RunView:
         steps: list[StepView] = []
         evidence = self._verification_views(run)
+        approvals: dict[str, list[ApprovalRecord]] = {}
+        for record in self._approval_store.for_run(run.run_id):
+            approvals.setdefault(record.step_id, []).append(record)
         for planned in run.plan.steps if run.plan else ():
             step = self._find_step(run.run_id, planned.id)
             if step is None:
@@ -801,6 +807,9 @@ class ApiService:
                         else None
                     ),
                     verification=matched,
+                    decision=_decision_view(
+                        step_decision(approvals.get(step.step_id, ()), step.action_hash)
+                    ),
                 )
             )
         return RunView(
@@ -849,6 +858,7 @@ class ApiService:
             expires_at=record.expires_at,
             decision=record.decision,
             decided_by=record.decided_by,
+            comment=None if record.decided_by == SYSTEM_ACTOR else record.comment,
             typed_fields=tuple(
                 TypedFieldView(path=f.path, value=f.value) for f in shown if f.kind == "typed"
             ),
@@ -956,4 +966,20 @@ def _event_view(event: AuditEvent) -> AuditEventView:
         payload_hash=event.payload_hash,
         hash=event.hash,
         ts=event.ts,
+    )
+
+
+def _decision_view(record: ApprovalRecord | None) -> DecisionView | None:
+    """M34: a person's reason as `comment`; GAWE's own closure reason as `closed_because` only, so
+    it is never read as a person's words."""
+    if record is None or record.decision is None:
+        return None
+    assert record.decided_by is not None and record.decided_at is not None
+    system = record.decided_by == SYSTEM_ACTOR
+    return DecisionView(
+        outcome=record.decision,
+        decided_by=record.decided_by,
+        decided_at=record.decided_at,
+        comment=None if system else record.comment,
+        closed_because=record.comment if system else None,
     )

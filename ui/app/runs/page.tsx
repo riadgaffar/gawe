@@ -1,7 +1,9 @@
 import Link from "next/link";
 import { Shell } from "@/components/Shell";
+import { Person } from "@/components/Person";
 import { StatusBadge } from "@/components/StatusBadge";
 import { relativeTime } from "@/lib/format";
+import { lookUpPeople } from "@/lib/people";
 import { requireSession } from "@/lib/session";
 import { StartRunForm } from "./StartRunForm";
 
@@ -12,6 +14,7 @@ export default async function RunsPage() {
   const runs = await client.listRuns();
   // An API from before /v1/profiles answers 404: offer every sample, as before.
   const profiles = await client.profiles().catch(() => null);
+  const people = await lookUpPeople(client.people, runs.map((run) => run.acting_user_id));
   return (
     <Shell me={me}>
       <h1>Runs</h1>
@@ -29,7 +32,7 @@ export default async function RunsPage() {
               <tr key={run.run_id}>
                 <td><Link href={`/runs/${encodeURIComponent(run.run_id)}`}>{run.objective}</Link></td>
                 <td><StatusBadge status={run.status} /></td>
-                <td>{run.acting_user_id}</td>
+                <td><Person id={run.acting_user_id} people={people} place="table" /></td>
                 <td>{relativeTime(run.created_at)}</td>
               </tr>
             ))}

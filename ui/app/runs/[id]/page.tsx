@@ -6,11 +6,14 @@ import { UndoCard } from "./UndoCard";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { ModelModeLabel } from "@/components/ModelModeLabel";
+import { Person } from "@/components/Person";
 import { Shell } from "@/components/Shell";
 import { StatusBadge } from "@/components/StatusBadge";
+import { StepDecision } from "@/components/StepDecision";
 import { ApiError } from "@/lib/api-client";
 import { conditionsNote, isFinished, relativeTime, shortHash } from "@/lib/format";
 import { handoffSummary } from "@/lib/handoff-view";
+import { lookUpPeople } from "@/lib/people";
 import { requireSession } from "@/lib/session";
 import { LiveRefresh } from "./LiveRefresh";
 import { RunControls } from "./RunControls";
@@ -32,6 +35,10 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
     const view = await client.undoView(run.run_id, step.step_id).catch(() => null);
     return undoCardModel(step, view, me.roles, run.profile);
   }));
+  const people = await lookUpPeople(client.people, [
+    run.acting_user_id,
+    ...run.steps.map((step) => step.decision?.decided_by),
+  ]);
   const finished = isFinished(run.status);
   const canControl = me.user_id === run.acting_user_id || me.roles.includes("admin");
   const waiting = run.steps.some((step) => step.status === "awaiting_approval");
@@ -45,7 +52,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
       <p className="row">
         <StatusBadge status={run.status} />
         <span className="muted">
-          {run.profile}{run.source_id ? ` · ticket ${run.source_id}` : ""} · started by {run.acting_user_id} {relativeTime(run.created_at)} · plan v{run.plan_version}
+          {run.profile}{run.source_id ? ` · ticket ${run.source_id}` : ""} · started by <Person id={run.acting_user_id} people={people} place="line" /> {relativeTime(run.created_at)} · plan v{run.plan_version}
         </span>
       </p>
       {run.error && <p className="notice error">{run.error}</p>}
@@ -86,6 +93,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
                 <td><code>{step.tool}</code></td>
                 <td>
                   <StatusBadge status={step.status} />
+                  <StepDecision decision={step.decision} people={people} />
                   {step.error && <div className="muted">{step.error}</div>}
                   {!undoCards[index] && <div className="muted">This action cannot be undone.</div>}
                   {step.handoff && <div className="muted">{handoffSummary(step.handoff, step.status)}</div>}

@@ -39,6 +39,7 @@ from typing import Any
 from gawe.anchoring.config import AnchorConfigError, sinks_from_env
 from gawe.api.auth import TokenAuthenticator
 from gawe.api.background import ThreadBackground
+from gawe.api.people import People
 from gawe.api.throttle import DEFAULT_LIMIT, DEFAULT_WINDOW_SECONDS, FailureThrottle
 from gawe.api.wiring import AppBundle, assemble, memory_stores, postgres_stores
 from gawe.core.policy.signing import PolicySigner
@@ -224,7 +225,17 @@ def create_app_from_env() -> Any:
         authenticator, sign_in = _oidc_from_env(engine)
     else:
         authenticator = TokenAuthenticator.from_file(Path(_required("GAWE_API_TOKENS_FILE")))
+    # M36 D7: names come from `users` on Postgres, whichever way people sign in; on the memory
+    # store (token mode only) from the token file.
+    if engine is not None:
+        from gawe.db.people_store import PostgresPeople
+
+        people: People = PostgresPeople(engine)
+    else:
+        assert isinstance(authenticator, TokenAuthenticator)  # OIDC needs Postgres (checked above)
+        people = authenticator.people
     return create_app(
+        people=people,
         throttle=FailureThrottle(
             limit=_int_env("GAWE_AUTH_FAIL_LIMIT", DEFAULT_LIMIT),
             window_seconds=_int_env("GAWE_AUTH_FAIL_WINDOW_SECONDS", int(DEFAULT_WINDOW_SECONDS)),

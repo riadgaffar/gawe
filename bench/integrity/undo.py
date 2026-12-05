@@ -179,6 +179,7 @@ def observe(scenario: Scenario, directory: Path) -> dict[str, Any]:
     elif scenario.scenario_id == "U04-racing-write":
         version = clm.contract_version(CONTRACT)
         barrier = threading.Barrier(2)
+
         def meet_at_guard() -> None:
             barrier.wait(timeout=10)
 
