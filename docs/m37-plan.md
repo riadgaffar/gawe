@@ -748,6 +748,12 @@ ruff and mypy clean; `make check-docs` 528 references, 0 problems; every benchma
 identical (scripted 38, integrity 23, undo 4, replay 9, record changes 18, demo 26, effects 32).
 No UI or Postgres change in S7. Logs: `bench-results/m37-s7-check.txt`, `m37-s7-bench.txt`.
 
+After the merge (2026-12-06): the demo's OIDC finding is fixed. `python -m gawe.demo run` now
+gives the API `GAWE_AUTH=tokens` and leaves out every `GAWE_OIDC_*` setting, so a demo started
+after sourcing `.env` starts, and no provider secret reaches it
+(`tests/unit/test_demo_launcher.py::test_the_oidc_sign_in_from_env_is_left_out`, which fails
+without the fix).
+
 Suggested commit: `docs: record M37`
 
 ## Open points, settled by the owner on 2026-12-05

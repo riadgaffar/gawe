@@ -213,9 +213,8 @@ revision moves, Bob's approval is refused with `record_changed`, and the run's r
 To clear the demo's ratings afterwards, use **Undo** on each run, or remove the two GAWE risk
 fields' values by hand in Salesforce.
 
-The demo itself (`make demo`) uses the memory store and token sign-in. If your `.env` sets the
-OIDC sign-in from [oidc.md](oidc.md), unset `GAWE_AUTH`, `GAWE_STORE` and `GAWE_OIDC_PROVIDERS`
-for the demo run; the demo doesn't do it for you yet.
+The demo always signs people in with its own tokens: if your `.env` sets the OIDC sign-in from
+[oidc.md](oidc.md), the demo leaves those settings out.
 
 ## Contract files (M37)
 

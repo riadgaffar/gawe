@@ -489,8 +489,6 @@ Reader suggestions weighed and not adopted, with the reason:
   (api.md, Running extraction).
 - Salesforce's file binding is proved on one Developer Edition org with no other file
   automations; something in a real org has to set `Gawe_Document_Id__c`.
-- `make demo` inherits `.env`'s OIDC settings (`GAWE_AUTH=oidc`), which the memory demo can't
-  use; unset `GAWE_AUTH`, `GAWE_STORE` and `GAWE_OIDC_PROVIDERS` for the demo run.
 - Failed-sign-in limiting is per address; behind the UI all users share one address. See docs/threat-model.md.
 - Dependencies are not scanned automatically; `npm audit` reported no issues in the UI on a fresh install (2026-11-09).
 - Policy argument paths must be declared object properties. A tool schema that uses `$ref`,

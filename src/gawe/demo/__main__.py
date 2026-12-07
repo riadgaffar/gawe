@@ -40,9 +40,15 @@ def api_env(
 ) -> dict[str, str]:
     """The API's environment: the contract review app, the scripted model, the companies'
     settings and the demo's tokens. Signing and review-sample keys are made for the run unless
-    set."""
+    set.
+
+    The demo always signs people in with its own tokens. `.env` may hold the OIDC settings for
+    the development API (`GAWE_AUTH=oidc` and `GAWE_OIDC_*`, M32): those are left out, so a
+    demo started after sourcing `.env` still starts, and no provider secret reaches it."""
+    kept = {k: v for k, v in base.items() if not k.startswith("GAWE_OIDC_")}
     return {
-        **base,
+        **kept,
+        "GAWE_AUTH": "tokens",
         "GAWE_APP": "gawe.apps.contract_review:bundle",
         "GAWE_LLM_PROVIDER": "demo",
         "GAWE_STORE": store,

@@ -448,7 +448,8 @@ identical. Migration 0016 adds a schema check or two. The test counts grow.
   embedded in a PDF). No file saved by Word, from a scanner or with an OCR text layer has been
   through extraction, so the image and sparse-text thresholds are untuned on real files.
 - Found in the build (S6): `make demo` inherits `.env`'s OIDC settings, which the memory demo
-  can't use. Not fixed; the workaround is in salesforce.md.
+  can't use. Fixed after M37 (2026-12-06): the demo forces token sign-in and leaves out
+  `GAWE_OIDC_*`.
 
 ## 7. Questions for the owner
 

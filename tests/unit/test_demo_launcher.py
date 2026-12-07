@@ -51,6 +51,26 @@ def test_the_model_setting_from_env_is_overridden(tmp_path: Path) -> None:
     assert (env["GAWE_LLM_PROVIDER"], env["GAWE_STORE"]) == ("demo", "memory")
 
 
+@pytest.mark.parametrize("store", ["memory", "postgres"])
+def test_the_oidc_sign_in_from_env_is_left_out(tmp_path: Path, store: str) -> None:
+    # .env set up for M32's sign-in, sourced before `make demo` (found in M37 S6).
+    env = launcher.api_env(
+        {
+            "GAWE_AUTH": "oidc",
+            "GAWE_OIDC_PROVIDERS": "keycloak",
+            "GAWE_OIDC_KEYCLOAK_SECRET": "s3cret",
+            "GAWE_CLM": "salesforce",
+        },
+        store=store,
+        tokens_dir=tmp_path,
+        systems_dir=tmp_path,
+    )
+    assert env["GAWE_AUTH"] == "tokens"
+    assert not [k for k in env if k.startswith("GAWE_OIDC_")]
+    assert "s3cret" not in env.values()
+    assert env["GAWE_CLM"] == "salesforce"  # the contract system is still the caller's choice
+
+
 def test_the_ui_gets_the_demo_flag_and_the_local_api(tmp_path: Path) -> None:
     env = launcher.ui_env({}, tokens_dir=tmp_path)
     assert env == {
