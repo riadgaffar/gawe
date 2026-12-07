@@ -60,7 +60,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | 403 | `forbidden` | right tenant, wrong role or not the owner; refused self-approval; a service on a route not open to services |
 | 404 | `not_found` | no such run or approval, **or it belongs to another tenant** |
 | 409 | `conflict` | approval already decided or expired, action hash mismatch, run busy |
-| 429 | `too_many_requests` | too many failed sign-ins from this address; `Retry-After` says how long (default: 20 failures in 5 minutes) |
+| 429 | `too_many_requests` | too many failed sign-ins from this address; `Retry-After` says how long (default: 20 failures in 5 minutes). Also two files already being read when a run starts from a contract's file (`Retry-After: 5`, see [Contract documents](#contract-documents-from-the-contract-system-m37)) |
 | 413 | `payload_too_large` | body over the size cap (default 1.5 MB) |
 | 422 | `validation_error` / `bad_request` | malformed body (details list field and reason, never the values) |
 
@@ -75,6 +75,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/people?id=…` | any user (not a *service*) | the people and scripts behind up to 100 user ids in the caller's tenant, for display; see [People and names](#people-and-names-m36) |
 | `GET /v1/tools` | any user, *service* | registered tools with input schemas |
 | `GET /v1/profiles` | any user | the profiles a run may be started with here, sorted; the UI offers only samples for these |
+| `GET /v1/profile-inputs` | any user | how each of those profiles takes its document: `{"contract_review": "upload" \| "source", ...}` |
 | `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
 | `POST /v1/settings/proposals` | `admin` | propose new settings: starts a settings run a `security_admin` decides |
 | `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |
@@ -235,7 +236,8 @@ the step is read back by its key, as for any write.
 ## Runs started from a record
 
 A profile can read its document from a record in another system instead of an upload. IT Access
-reads from the ticket system:
+reads from the ticket system; contract review, since M37, can read the contract's own file (see
+[Contract documents](#contract-documents-from-the-contract-system-m37)):
 
 - `source_id` is required, and `document` is refused. The id is at most 64 characters of
   letters, digits, `.`, `_` and `-`.
@@ -272,6 +274,121 @@ The approval view also splits the arguments the way the tool declares them:
 
 Values a tool does not declare are listed as free text. `resolved_args` stays in the view for
 clients that need the raw arguments.
+
+## Contract documents from the contract system (M37)
+
+Contract review reads an uploaded document by default. With `GAWE_CONTRACT_DOCUMENTS=source`
+(the mock), or always with `GAWE_CLM=salesforce`, it reads the contract's own file from the
+contract system instead, and the rating is bound to that file.
+
+**Starting a run.** `POST /v1/runs` with `profile: "contract_review"` and `source_id: "C-1001"`, the
+contract id; `document` is refused. `GET /v1/profile-inputs` says which way each profile takes
+its document; the UI shows a contract id field instead of the file picker when it's `source`.
+In Salesforce mode `GAWE_CONTRACT_DOCUMENTS=upload` refuses to start.
+
+**Which file.** In Salesforce, the file the contract names in `Gawe_Document_Id__c`, which must be
+linked to it, at its latest version. A contract with files but none named is refused, even with
+one file. The mock picks the named file, or the only one. GAWE reads PDF with a text layer,
+`.docx`, plain text and Markdown; the type comes from the bytes, and the system's label must
+agree.
+
+**A refused start** creates no run. Each refusal is a `422 bad_request` whose message ends with
+its code; nothing from the file, its name or its text is in it:
+
+| Code | Why |
+|---|---|
+| `document_not_found` | the contract has no file |
+| `document_ambiguous` | several files and none named (the mock) |
+| `document_not_named` | files are linked but none is named (Salesforce) |
+| `document_not_linked` | the named file isn't linked to the contract, or GAWE's user can't see it |
+| `document_too_large` | over 10 MB, a `.docx` over 50 MB unpacked or 2,000 parts, or a PDF over 500 pages |
+| `document_too_long` | the text is over 200,000 characters; it's never cut short |
+| `document_type_mismatch` | the bytes aren't the type the label says, or not a type GAWE reads |
+| `document_encrypted` | an encrypted PDF |
+| `document_has_no_text` | no text layer (a scan) |
+| `document_has_images` | images cover over a quarter of a page, or of the page size for a group of Word images with no text between them |
+| `document_text_too_sparse` | a PDF averaging under 500 characters a page (text drawn as outlines, for one) |
+| `document_timeout` | extraction took over 30 seconds |
+| `document_unreadable` | malformed or hostile, or the extraction process died |
+| `source_not_found` | no such contract |
+| `source_unavailable` | the contract system failed or couldn't be reached |
+
+`extraction_busy` is the `429` above: two files are already being read in this process. A third
+start is refused at once, not queued.
+
+**What the run keeps.** `source_id`, and `source_version` in `GET /v1/runs/{id}`: the system,
+`document_id`, `version_id`, the file's `sha256` and `byte_size`, `file_type`, `pages`, and the
+marks `hidden_chars` (characters a person can't see when they open the file; exact for Word,
+approximate for PDF, as `hidden_exact` says) and `tracked_changes` (unaccepted changes in a Word
+file, read as if accepted). Ids, a hash, counts and flags; never text. An uploaded run's
+`source_version` is `null`. The text the Reader sees includes hidden text, so the run view shows
+both marks to the approver.
+
+**After the approval.** Preparation checks the contract's revision, then chooses the file again
+and refuses the step with `document_changed` if it's another file or version. In Salesforce every
+file change moves the revision (new version, link, unlink, delete, the named field), so a change
+after preparation fails the write with `record_changed`. A step whose tool takes a contract id is
+refused with `wrong_contract` if the id isn't the run's own, after `$ref` resolution, before
+preparation.
+
+**Record evidence** for such a refusal (the step's `record_evidence`, see [Captured record
+fields](#captured-record-fields-and-refusal-comparisons-m27)) gains `document`:
+`state` (`changed`, `unchanged` or `unavailable`), the `run_document_id` and `run_version_id` the
+run read, the `current_document_id` and `current_version_id` the contract pointed at when the
+refusal was observed, `reason` (a refusal code, when the current file couldn't be chosen) and
+`observed_at`. It's read once, after the refusal, by ids only; the file isn't downloaded. `null`
+for an uploaded run.
+
+### Coverage
+
+A refused start leaves no run, so GAWE records every start that's about the document in
+`document_attempts`: tenant, contract id, `accepted` (with the run) or `refused` (with the code),
+who and when. No file content or name. To see what that costs in coverage:
+
+```bash
+python -m gawe.admin coverage --tenant <tenant id or name> [--since 2026-12-01]
+```
+
+It needs `GAWE_DATABASE_URL` (Postgres) and the same `GAWE_CLM` as the API. `--tenant` is needed
+when the database has more than one tenant: the contract inventory isn't divided by tenant. It
+writes nothing. For each contract the integration can see (the mock's contracts; in Salesforce,
+every Contract with a GAWE id GAWE's user can query) it prints the latest attempt and the latest
+confirmed rating, and one status:
+
+- **never tried (API):** no start from the API;
+- **unresolved:** the latest attempt was refused and no confirmed rating is newer;
+- **accepted, no confirmed rating since:** the file was read, but the run is waiting, was
+  rejected or failed, or its write wasn't confirmed;
+- **rated:** a confirmed rating at or after the latest attempt.
+
+Then the period's totals: attempts, accepted, refused by code, and the refusal rate. `--since`
+limits the totals only; the latest facts are all time, so an old refusal stays unresolved.
+
+How to read it:
+- "Rated" means a confirmed write: the step ran and its read-back confirmed what the system
+  recorded. An approval, a prepared step or an accepted file doesn't count.
+- Left out: contracts GAWE's credential can't see; malformed and unauthenticated starts;
+  starts refused as busy, for an unknown contract or during an outage (these count only in the
+  `gawe.document.attempts` metric, as `not_counted`); uploads, CLI runs and benchmarks.
+- Ratings come from any start path, but attempts only from the API.
+
+### Running extraction
+
+Files are turned into text in a child process, one per file: the bytes on standard input, an
+empty environment, no inherited open files, an empty working folder removed afterwards, killed
+after 30 seconds. On Linux it also gets 512 MB of address space and 30 s of CPU. At most two run
+at a time per GAWE process.
+
+That limits what a hostile file can take: memory, CPU, time. **It isn't a security boundary.** The
+child runs as GAWE's operating-system user, so a parser bug that runs code could read what GAWE
+can (`.env`, the SQLite stores) and reach the network. Where contract files come from people
+outside the company, run extraction where it can't: under its own user with no read access to
+GAWE's files, or in a container or sandbox with no network. GAWE doesn't do this for you (threat
+T66).
+
+**macOS has no memory or CPU limits**: only the 30-second kill and the two-at-a-time cap hold,
+and startup logs a warning. Use it for development. Any other platform without the limits
+refuses to start with the source on.
 
 ## Undoing a rating
 

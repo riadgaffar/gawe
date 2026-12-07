@@ -7,7 +7,9 @@ verification reports it broken at that event, as it would for an edit made later
 as a fixture everywhere the demo names it.
 
 The run assesses C-1004, which no scene uses, in scratch mock systems of its own, so it changes
-neither the demo's contract system nor any rating history a scene reads.
+neither the demo's contract system nor any rating history a scene reads. The mock contract
+system and uploads are named here, not taken from `GAWE_CLM` or `GAWE_CONTRACT_DOCUMENTS`: with
+the demo against Salesforce (M31), the fixture must never touch the real org.
 """
 
 import tempfile
@@ -18,6 +20,8 @@ from gawe.api.auth import Identity
 from gawe.api.background import InlineBackground
 from gawe.api.wiring import Stores, assemble, memory_stores
 from gawe.apps import contract_review
+from gawe.connectors.base import Ledger
+from gawe.connectors.mock_clm import MockCLM
 from gawe.core.models import AuditEvent
 from gawe.core.policy.signing import PolicySigner
 from gawe.core.records import StepRecord
@@ -66,8 +70,13 @@ def build(signer: PolicySigner) -> Fixture:
     who = Identity(company.tenant_id, alice.user_id, frozenset(alice.roles))
     scratch = memory_stores()
     with tempfile.TemporaryDirectory(prefix="gawe-demo-fixture-") as tmp:
+        scratch_clm = MockCLM.from_seed(
+            contract_review.HERE / "samples" / "clm_seed.json", Ledger(Path(tmp) / "ledger.jsonl")
+        )
         service = assemble(
-            contract_review.bundle(Path(tmp), settings=settings()),
+            contract_review.bundle(
+                Path(tmp), clm=scratch_clm, settings=settings(), documents="upload"
+            ),
             stores=scratch,
             signer=signer,
             provider=FakeProvider([FINDINGS, PLAN]),

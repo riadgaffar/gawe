@@ -9,6 +9,7 @@ import type {
   HandoffView,
   MeView,
   PersonView,
+  ProfileInputs,
   ProposalView,
   ReviewItemView,
   SettingsView,
@@ -68,6 +69,7 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
     people: (ids: string[]) =>
       call<PersonView[]>("GET", `/v1/people?${ids.map((id) => `id=${enc(id)}`).join("&")}`),
     profiles: () => call<string[]>("GET", "/v1/profiles"),
+    profileInputs: () => call<ProfileInputs>("GET", "/v1/profile-inputs"),
     listRuns: (limit = 50) => call<RunView[]>("GET", `/v1/runs?limit=${limit}`),
     getRun: (id: string) => call<RunView>("GET", `/v1/runs/${enc(id)}`),
     undoView: (runId: string, stepId: string) =>

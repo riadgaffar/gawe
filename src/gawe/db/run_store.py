@@ -18,6 +18,7 @@ from sqlalchemy.exc import DBAPIError
 
 from gawe.core.models import Plan, PolicyDecision
 from gawe.core.runs import RunNotFoundError, RunRecord, StaleRunError, check_update_fields
+from gawe.core.sources import DocumentRef
 from gawe.core.statemachine import RunStatus, check_run_transition
 from gawe.db.bind import Bind, connection_for
 
@@ -28,7 +29,7 @@ _COLUMNS = (
     "CAST(r.acting_user_id AS text) AS acting_user_id, r.roles, r.objective, r.profile, "
     "r.status, r.document, r.findings_schema_id, r.findings, r.decisions, r.error, "
     "r.created_at, r.completed_at, r.current_plan_version AS plan_version, r.source_id, "
-    "r.model_mode, r.settings_version, "
+    "r.model_mode, r.settings_version, r.document_ref, "
     "(SELECT p.steps FROM plans p WHERE p.run_id = r.id AND p.version = r.current_plan_version) "
     "AS plan_steps, "
     "(SELECT p.planner_model FROM plans p "
@@ -53,10 +54,10 @@ _LIST_BY_STATUS = text(
 )
 _INSERT = text(
     "INSERT INTO runs (id, tenant_id, acting_user_id, roles, objective, profile, status, "
-    "document, source_id, model_mode, settings_version, created_at) VALUES "
+    "document, source_id, model_mode, settings_version, document_ref, created_at) VALUES "
     "(CAST(:run_id AS uuid), CAST(:tenant_id AS uuid), CAST(:acting_user_id AS uuid), :roles, "
     ":objective, :profile, :status, :document, :source_id, :model_mode, :settings_version, "
-    ":created_at)"
+    "CAST(:document_ref AS jsonb), :created_at)"
 )
 _INSERT_PLAN = text(
     "INSERT INTO plans (run_id, version, steps, planner_model, validated_at) "
@@ -98,6 +99,9 @@ def _to_record(row: Any) -> RunRecord:
         source_id=row["source_id"],
         model_mode=row["model_mode"],
         settings_version=row["settings_version"],
+        document_ref=(
+            DocumentRef(**row["document_ref"]) if row["document_ref"] is not None else None
+        ),
     )
 
 
@@ -122,6 +126,9 @@ class PostgresRunStore:
             "source_id": run.source_id,
             "model_mode": run.model_mode,
             "settings_version": run.settings_version,
+            "document_ref": (
+                None if run.document_ref is None else _dumps(run.document_ref.model_dump())
+            ),
             "created_at": run.created_at,
         }
         with connection_for(self._bind) as conn:

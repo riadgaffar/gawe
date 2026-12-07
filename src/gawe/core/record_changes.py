@@ -121,6 +121,26 @@ class RecordObservation(RecordFields):
         return self
 
 
+class DocumentObservation(FrozenModel):
+    """M37: which file the contract pointed at when read after a refusal. Ids only; the run's
+    own document reference says which file it read."""
+
+    observed_at: AwareDatetime
+    status: Literal["observed", "unavailable"]
+    document_id: Subject | None = None
+    version_id: Subject | None = None
+    reason: Annotated[str, Field(strict=True, pattern=r"^[a-z_]{1,40}$")] | None = None
+
+    @model_validator(mode="after")
+    def _shape(self) -> "DocumentObservation":
+        observed = self.document_id is not None and self.version_id is not None
+        if (self.status == "observed") != observed or (self.status == "observed") == (
+            self.reason is not None
+        ):
+            raise ValueError("an observed file has ids and no reason; an unavailable one a reason")
+        return self
+
+
 class RefusalDiagnostic(FrozenModel):
     format: Literal[1] = 1
     action_hash: Digest
@@ -128,6 +148,7 @@ class RefusalDiagnostic(FrozenModel):
     coverage: Literal["complete", "partial"]
     # Covers the shipped replay batch bound without accepting unbounded evidence.
     observations: tuple[RecordObservation, ...] = Field(min_length=1, max_length=200)
+    document: DocumentObservation | None = None  # M37: only for a run that read a file
 
     @model_validator(mode="after")
     def _unique_subjects(self) -> "RefusalDiagnostic":

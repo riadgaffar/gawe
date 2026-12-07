@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import pytest
+from tests.fixtures.documents import contract_text
 from tests.helpers import signer
 
 from gawe.api.auth import Identity
@@ -218,6 +219,17 @@ def test_a_restore_puts_back_the_earlier_rating_or_none() -> None:
 # --- contract review on Salesforce --------------------------------------------------------------
 
 
+FINDINGS = {"parties": [], "risk_level": "low", "flagged_clauses": [], "summary": "Capped."}
+
+
+def with_file(fake: FakeSalesforce, contract_id: str = "C-1001") -> str:
+    """An admin attaches the contract's file and names it (M37: runs read it, never an
+    upload)."""
+    document_id = fake.attach(contract_id, contract_text(1500).encode(), "TEXT")
+    fake.name(contract_id, document_id)
+    return document_id
+
+
 def rating_plan(level: str = "low") -> dict[str, Any]:
     args = {"contract_id": "C-1001", "risk_level": level, "summary": "Capped liability."}
     return {"steps": [{"id": "rate", "tool": "crm.write_assessment", "args": args}]}
@@ -228,7 +240,7 @@ def desk(tmp_path: Path, clm: SalesforceCLM, plans: list[Any]) -> Any:
         cr.bundle(tmp_path, clm=clm),
         stores=memory_stores(),
         signer=signer(),
-        provider=FakeProvider(plans),
+        provider=FakeProvider([FINDINGS, *plans]),
         background=InlineBackground(),
     )
 
@@ -239,8 +251,14 @@ def approve(svc: Any, run_id: str) -> Any:
     return svc.get_run(ALICE, run_id)
 
 
-def test_with_nothing_proved_the_rating_and_signature_are_only_prepared(tmp_path: Path) -> None:
-    fake, clm = org()
+def test_with_only_documents_proved_the_rating_and_signature_are_only_prepared(
+    tmp_path: Path,
+) -> None:
+    fake = FakeSalesforce(SEED)
+    with_file(fake)
+    clm = SalesforceCLM(
+        SalesforceClient(fake_config(), transport=fake.transport()), document_bound=True
+    )
     b = cr.bundle(tmp_path, clm=clm)
     assert {
         ("crm.write_assessment", "3.0.0"),
@@ -254,7 +272,9 @@ def test_with_nothing_proved_the_rating_and_signature_are_only_prepared(tmp_path
     }
     assert b.undoable == {}
     svc = desk(tmp_path, clm, [rating_plan()])
-    run = svc.start_run(ALICE, objective="Rate C-1001", profile="contract_review")
+    run = svc.start_run(
+        ALICE, objective="Rate C-1001", profile="contract_review", source_id="C-1001"
+    )
     view = svc.get_run(ALICE, run.run_id)
     assert view.status == "waiting_for_person"  # handed to a legal reviewer to do by hand (M20)
     (step,) = view.steps
@@ -265,14 +285,20 @@ def test_with_nothing_proved_the_rating_and_signature_are_only_prepared(tmp_path
 
 def test_once_proved_the_rating_is_written_and_read_back(tmp_path: Path) -> None:
     fake, _ = org()
+    document_id = with_file(fake)
     client = SalesforceClient(fake_config(), transport=fake.transport())
     proved = {identity: NEEDED for identity in cr.CONTRACT_WRITES}
-    clm = SalesforceCLM(client, guarantees=proved)
+    clm = SalesforceCLM(client, guarantees=proved, document_bound=True)
     b = cr.bundle(tmp_path, clm=clm)
     assert b.prepare_only == {cr.SIGNATURE: "legal_reviewer"}
     assert b.undoable == {}  # nothing proved reversible yet
     svc = desk(tmp_path, clm, [rating_plan()])
-    run = svc.start_run(ALICE, objective="Rate C-1001", profile="contract_review")
+    run = svc.start_run(
+        ALICE, objective="Rate C-1001", profile="contract_review", source_id="C-1001"
+    )
+    reference = svc.get_run(ALICE, run.run_id).source_version
+    assert reference is not None and reference.system == "salesforce"
+    assert reference.document_id == document_id
     done = approve(svc, run.run_id)
     assert done.status == "completed" and done.steps[0].status == "succeeded"
     (evidence,) = svc.verification_evidence(ALICE, run.run_id)

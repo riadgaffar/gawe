@@ -7,14 +7,35 @@ from typing import Any, Literal
 
 from gawe.core.record_changes import (
     CapturedField,
+    DocumentObservation,
     RecordObservation,
     RefusalDiagnostic,
     SnapshotSpec,
 )
 from gawe.core.runs import RunRecord
+from gawe.core.sources import SourceError
 
 REFUSAL_CODES = frozenset({"record_changed", "event_changed"})
 RecordRead = Callable[[str, RunRecord], tuple[Mapping[str, Any], str] | None]
+# M37: the file the run's contract points at now, as (document id, version id); ids only, no
+# download. None when there's nothing to compare (the run read no file from this system).
+DocumentRead = Callable[[RunRecord], tuple[str, str] | None]
+
+
+def observe_document(
+    read: DocumentRead, run: RunRecord, *, now: datetime
+) -> DocumentObservation | None:
+    try:
+        current = read(run)
+    except SourceError as exc:
+        return DocumentObservation(observed_at=now, status="unavailable", reason=exc.code)
+    except Exception:
+        return DocumentObservation(observed_at=now, status="unavailable", reason="unreadable")
+    if current is None:
+        return None
+    return DocumentObservation(
+        observed_at=now, status="observed", document_id=current[0], version_id=current[1]
+    )
 
 
 def observe_record(
@@ -53,6 +74,7 @@ class RefusalObserver:
     subjects: Callable[[Mapping[str, Any]], tuple[str, ...]]
     read: RecordRead
     revisions: Callable[[Mapping[str, Any]], Mapping[str, str]] | None = None
+    document: DocumentRead | None = None
 
     def guard(
         self, args: Mapping[str, Any], observations: tuple[RecordObservation, ...]
@@ -108,11 +130,16 @@ class RefusalObserver:
                     observations.append(
                         observe_record(self.spec, subject, row, timing="after_refusal", now=clock())
                     )
+        document = None
+        if self.document is not None and run.document_ref is not None:
+            # A file change moves the revision too (M37 D8); say whether this run's file moved.
+            document = observe_document(self.document, run, now=clock())
         diagnostic = RefusalDiagnostic(
             action_hash=digest,
             code=code,  # type: ignore[arg-type]
             coverage="complete" if len(observations) == len(subjects) else "partial",
             observations=tuple(observations),
+            document=document,
         )
         diagnostic.validate_for(digest, {(self.spec.resource, s) for s in subjects})
         return diagnostic

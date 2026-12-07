@@ -356,6 +356,10 @@ def create_app(
     def profiles(who: Identity = Depends(identity)) -> list[str]:
         return service.list_profiles(who)
 
+    @app.get("/v1/profile-inputs")
+    def profile_inputs(who: Identity = Depends(identity)) -> dict[str, str]:
+        return service.profile_inputs(who)
+
     @app.post("/v1/runs", status_code=201)
     def start_run(body: StartRunBody, who: Identity = Depends(identity)) -> RunView:
         return service.start_run(

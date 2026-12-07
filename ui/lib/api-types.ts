@@ -60,11 +60,27 @@ export type HandoffMarkView = {
   reference: string | null;
 };
 
+export type ProfileInputs = Record<string, "source" | "upload">;
+
+export type DocumentRefView = {
+  system: string;
+  document_id: string;
+  version_id: string;
+  sha256: string;
+  byte_size: number;
+  file_type: string;
+  pages: number | null;
+  hidden_chars: number;
+  hidden_exact: boolean;
+  tracked_changes: boolean;
+};
+
 export type RunView = {
   run_id: string;
   objective: string;
   profile: string;
   source_id: string | null;
+  source_version?: DocumentRefView | null;
   // M29: set only for a run under the scripted demo model.
   model_mode?: "honest" | "fooled" | null;
   status: string;
@@ -305,9 +321,17 @@ export type RecordTargetView = {
   snapshot: RecordSnapshot | null; observation: RecordObservation | null;
   rows: { before: CapturedField; observed: CapturedField; changed: boolean }[];
 };
+// M37: the file a run read against the one its contract pointed at after a refusal.
+export type DocumentChangeView = {
+  state: "changed" | "unchanged" | "unavailable";
+  run_document_id: string; run_version_id: string;
+  current_document_id: string | null; current_version_id: string | null;
+  reason: string | null; observed_at: string;
+};
 export type RecordEvidenceView = {
   action_hash: string; code: "record_changed" | "event_changed" | null;
   coverage: "complete" | "partial" | "unavailable"; records: RecordTargetView[];
+  document?: DocumentChangeView | null;
 };
 
 // M30: a tenant's app settings, their versions, and a proposal with its dry run.

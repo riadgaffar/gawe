@@ -28,6 +28,7 @@ from gawe.core.approvals import (
     InMemoryApprovalStore,
 )
 from gawe.core.audit import AuditLog, AuditStore, InMemoryAuditStore
+from gawe.core.document_attempts import AttemptStore, InMemoryAttemptStore
 from gawe.core.executor import Executor, RetryPolicy, ToolImplementation
 from gawe.core.expiry import Revoker
 from gawe.core.guarantees import GUARANTEES, DispatchCondition, required, rule_selects
@@ -113,6 +114,9 @@ class AppBundle:
     revokers: Mapping[tuple[str, str], Revoker] = field(default_factory=dict)
     # Profiles whose runs read their document from a record (a ticket) instead of an upload.
     sources: Mapping[str, DocumentSource] = field(default_factory=dict)
+    # M37: tool -> argument that must equal the run's source, after references resolve.
+    source_arguments: Mapping[str, str] = field(default_factory=dict)
+    source_mismatch_code: str = "wrong_source"
     # Which automatic, executed actions the next-day review may draw for a person to check.
     review_sample: SampleCandidate | None = None
     # (tool, version) -> the role that marks it done. The engine prepares these actions and a
@@ -138,6 +142,14 @@ def load_app_rules(bundle: AppBundle) -> tuple[Rule, ...]:
         raise ValueError(f"sources name profiles the app does not have: {sorted(unknown_profiles)}")
     if bundle.sources and bundle.reader_profile is None:
         raise ValueError("a profile with a source needs a Reader to read its document")
+    for tool, argument in bundle.source_arguments.items():
+        manifests = [m for m in bundle.manifests if m.name == tool]
+        if not manifests or tool not in bundle.tools:
+            raise ValueError("source argument names an unknown tool")
+        for manifest in manifests:
+            schema = manifest.proposal_schema or manifest.input_schema
+            if argument not in schema.get("properties", {}):
+                raise ValueError("source argument is absent from the tool schema")
     required = {(m.name, m.version) for m in bundle.manifests if m.preparation_required}
     if required != set(bundle.preparers):
         raise ValueError("preparation adapters must match required tool versions")
@@ -351,6 +363,8 @@ class Stores:
     undo: UndoStore = field(default_factory=InMemoryUndoStore)
     # M30: each tenant's settings versions.
     settings: SettingsVersionStore = field(default_factory=InMemorySettingsVersionStore)
+    # M37: every eligible attempt to start a run from a source's document (D10).
+    attempts: AttemptStore = field(default_factory=InMemoryAttemptStore)
 
 
 def memory_stores() -> Stores:
@@ -377,6 +391,7 @@ def memory_stores() -> Stores:
 def postgres_stores(engine: Any) -> Stores:
     """Every call commits on its own, which the executor's crash-recovery relies on."""
     from gawe.db.approval_store import PostgresApprovalStore
+    from gawe.db.attempt_store import PostgresAttemptStore
     from gawe.db.audit_store import PostgresAuditStore
     from gawe.db.execution_store import PostgresExecutionStore
     from gawe.db.history_store import PostgresHistoryReader, PostgresSubjectLocks
@@ -399,6 +414,7 @@ def postgres_stores(engine: Any) -> Stores:
         locks=PostgresSubjectLocks(engine),
         undo=PostgresUndoStore(engine),
         settings=PostgresSettingsVersionStore(engine),
+        attempts=PostgresAttemptStore(engine),
     )
 
 
@@ -617,6 +633,8 @@ def build_engine(
         settings_version=(
             bundle.tenant_settings.active_version if bundle.tenant_settings is not None else None
         ),
+        source_arguments=bundle.source_arguments,
+        source_mismatch_code=bundle.source_mismatch_code,
         trusted_plans={settings_runs.PROFILE: changes.plan_for} if changes is not None else None,
     )
     undo = UndoRuns(verification, orchestrator, stores.locks, telemetry)
@@ -726,6 +744,8 @@ def assemble(
         maintenance_runner=engine.runner,
         reviews=stores.reviews,
         sources=bundle.sources,
+        attempts=stores.attempts,
+        telemetry=telemetry,
         checked_not_enforced={
             k: tuple(c.name for c in v) for k, v in bundle.dispatch_conditions.items()
         },

@@ -3,18 +3,21 @@ import { useActionState, useEffect, useState } from "react";
 import { startRun, type ActionState } from "@/app/actions";
 import { Notice } from "@/components/Notice";
 import { SubmitButton } from "@/components/SubmitButton";
+import { inputMode, sourceLabel } from "@/lib/document-view";
+import type { ProfileInputs } from "@/lib/api-types";
 import { type Sample, servedSamples, startingProfile } from "@/lib/samples";
 
 /** `profiles`: what the API serves (`GET /v1/profiles`), or null if it didn't say. Samples for
  * any other profile are hidden, since the API would refuse them as an unknown profile. */
-export function StartRunForm({ profiles }: { profiles: string[] | null }) {
+export function StartRunForm({ profiles, inputModes = null }: { profiles: string[] | null; inputModes?: ProfileInputs | null }) {
   const [state, action] = useActionState<ActionState, FormData>(startRun, null);
   const [samples, setSamples] = useState<Sample[]>([]);
   const [objective, setObjective] = useState("");
   const [profile, setProfile] = useState(() => startingProfile(profiles));
   const [docText, setDocText] = useState("");
-  const [ticketId, setTicketId] = useState("");
+  const [sourceId, setSourceId] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const fromSource = inputMode(profile, inputModes) === "source";
 
   useEffect(() => {
     fetch("/samples/index.json")
@@ -27,14 +30,14 @@ export function StartRunForm({ profiles }: { profiles: string[] | null }) {
     const sample = samples.find((s) => s.file === file);
     if (!sample) return;
     setLoadError(null);
-    if (sample.ticket) {
-      setTicketId(sample.ticket);
+    if (inputMode(sample.profile, inputModes) === "source") {
+      setSourceId(sample.source_id ?? sample.ticket ?? "");
       setDocText("");
       setObjective(sample.objective);
       setProfile(sample.profile);
       return;
     }
-    setTicketId("");
+    setSourceId("");
     try {
       const response = await fetch(`/samples/${encodeURIComponent(sample.file)}`);
       if (!response.ok) throw new Error("not found");
@@ -67,20 +70,21 @@ export function StartRunForm({ profiles }: { profiles: string[] | null }) {
       </label>
       <label>
         Profile
-        <input name="profile" required value={profile} onChange={(e) => setProfile(e.target.value)} />
+        <input name="profile" required value={profile} onChange={(e) => { setProfile(e.target.value); setSourceId(""); setDocText(""); }} />
       </label>
-      <label>
-        Ticket id <span className="muted">(IT access reads the ticket itself; leave the document empty)</span>
-        <input name="source_id" value={ticketId} onChange={(e) => setTicketId(e.target.value)} />
-      </label>
-      <label>
-        Document (text or Markdown)
-        <textarea name="document" rows={8} value={docText} onChange={(e) => setDocText(e.target.value)} />
-      </label>
-      <label>
-        …or upload a .txt / .md file (replaces the text above)
-        <input name="file" type="file" accept=".txt,.md,text/plain,text/markdown" />
-      </label>
+      {fromSource ? <label>
+        {sourceLabel(profile)} id <span className="muted">(the document is read from the source system)</span>
+        <input name="source_id" required value={sourceId} onChange={(e) => setSourceId(e.target.value)} />
+      </label> : <div key={profile} className="stack">
+        <label>
+          Document (text or Markdown)
+          <textarea name="document" rows={8} value={docText} onChange={(e) => setDocText(e.target.value)} />
+        </label>
+        <label>
+          …or upload a .txt / .md file (replaces the text above)
+          <input name="file" type="file" accept=".txt,.md,text/plain,text/markdown" />
+        </label>
+      </div>}
       <Notice state={state} />
       <SubmitButton>Start run</SubmitButton>
     </form>

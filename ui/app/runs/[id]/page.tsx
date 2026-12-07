@@ -1,3 +1,5 @@
+import { SourceDocument } from "@/components/SourceDocument";
+import { documentRefusal, sourceLabel } from "@/lib/document-view";
 import { Fragment } from "react";
 import { RecordEvidenceCard } from "@/components/RecordEvidenceCard";
 import { refusalCardModel, isRevisionRefusal } from "@/lib/record-evidence";
@@ -52,10 +54,11 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
       <p className="row">
         <StatusBadge status={run.status} />
         <span className="muted">
-          {run.profile}{run.source_id ? ` · ticket ${run.source_id}` : ""} · started by <Person id={run.acting_user_id} people={people} place="line" /> {relativeTime(run.created_at)} · plan v{run.plan_version}
+          {run.profile}{run.source_id ? ` · ${sourceLabel(run.profile).toLowerCase()} ${run.source_id}` : ""} · started by <Person id={run.acting_user_id} people={people} place="line" /> {relativeTime(run.created_at)} · plan v{run.plan_version}
         </span>
       </p>
-      {run.error && <p className="notice error">{run.error}</p>}
+      <SourceDocument reference={run.source_version} />
+      {run.error && <p className="notice error">{documentRefusal(run.error) ?? run.error}</p>}
       {run.status === "waiting_verification" && <p className="notice wait">
         Waiting for the target system to confirm the action. No new work will start while confirmation is pending.
       </p>}
@@ -94,7 +97,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
                 <td>
                   <StatusBadge status={step.status} />
                   <StepDecision decision={step.decision} people={people} />
-                  {step.error && <div className="muted">{step.error}</div>}
+                  {step.error && <div className="muted">{documentRefusal(step.error) ?? step.error}</div>}
                   {!undoCards[index] && <div className="muted">This action cannot be undone.</div>}
                   {step.handoff && <div className="muted">{handoffSummary(step.handoff, step.status)}</div>}
                   {conditionsNote(step.checked_not_enforced) && (

@@ -4,7 +4,12 @@ from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any, Literal
 
-from gawe.api.schemas import RecordEvidenceView, RecordTargetView, VerificationView
+from gawe.api.schemas import (
+    DocumentChangeView,
+    RecordEvidenceView,
+    RecordTargetView,
+    VerificationView,
+)
 from gawe.core.canonical import action_hash
 from gawe.core.record_changes import RecordSnapshot, RefusalDiagnostic, compare_records
 from gawe.core.records import StepRecord
@@ -12,6 +17,33 @@ from gawe.core.refusals import REFUSAL_CODES, RefusalObserver
 from gawe.core.registry import ToolRegistry
 from gawe.core.runs import RunRecord
 from gawe.core.undo import UndoStore, restore_args, reversal_run_id
+
+
+def _document_change(
+    run: RunRecord, diagnostic: RefusalDiagnostic | None
+) -> DocumentChangeView | None:
+    """M37: whether the file this run read is still the one its contract points at."""
+    ref = run.document_ref
+    seen = diagnostic.document if diagnostic else None
+    if ref is None or seen is None:
+        return None
+    current = (seen.document_id, seen.version_id)
+    state: Literal["changed", "unchanged", "unavailable"] = (
+        "unavailable"
+        if seen.status != "observed"
+        else "unchanged"
+        if current == (ref.document_id, ref.version_id)
+        else "changed"
+    )
+    return DocumentChangeView(
+        state=state,
+        run_document_id=ref.document_id,
+        run_version_id=ref.version_id,
+        current_document_id=seen.document_id,
+        current_version_id=seen.version_id,
+        reason=seen.reason,
+        observed_at=seen.observed_at,
+    )
 
 
 class RecordPresenter:
@@ -154,4 +186,5 @@ class RecordPresenter:
             code=code,
             coverage=diagnostic.coverage if diagnostic else "unavailable",
             records=tuple(records),
+            document=_document_change(run, diagnostic),
         )

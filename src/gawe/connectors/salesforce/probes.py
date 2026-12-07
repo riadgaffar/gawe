@@ -16,6 +16,12 @@ probe passed in the run recorded in `proved.json`.
   nothing, including when that change put the old rating back.
 - `reversible`: a restore at the revision a write left puts the earlier rating back; one bound
   to a revision that moved since is refused.
+- `document_bound` (M37 D8): each change to the contract's files moves its revision, so a write
+  prepared before it is refused: a new version of the named file, a file linked, the named file
+  moved to that file, that link removed, the named file pointed at another contract's file, and
+  the named file deleted. These changes need an admin's rights, which GAWE's credential doesn't
+  have (by design), so they go through `FileChanges`: the owner's session live, the fake's hooks
+  offline. With no `FileChanges` the probe isn't tested, and nothing about documents is declared.
 
 A probe proves the org did this when it ran. It doesn't prove other code in the org (validation
 rules, flows, other integrations) never interferes; a real deployment reruns them in its own org.
@@ -25,16 +31,107 @@ The contract's rating is put back as it was at the end.
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from gawe.connectors.base import ConnectorError
 from gawe.connectors.salesforce.client import SalesforceError, SalesforceUnavailable, soql_literal
-from gawe.connectors.salesforce.connector import OPERATION_OBJECT, PROBED, SalesforceCLM
+from gawe.connectors.salesforce.connector import (
+    DOCUMENT_PROBE,
+    OPERATION_OBJECT,
+    PROBED,
+    SalesforceCLM,
+    org_identity,
+)
 from gawe.connectors.salesforce.faults import FaultTransport
+from gawe.connectors.salesforce.sf_cli import SfCliError
+from gawe.core.sources import SourceError
 
 Result = Literal["pass", "fail", "not_tested"]
-GUARANTEES = PROBED
+GUARANTEES = (*PROBED, DOCUMENT_PROBE)
 CONTRACT = "C-1004"
+OTHER_CONTRACT = "C-1003"  # holds a file the probe points C-1004's field at
+
+
+PROBE_TITLE = "GAWE probe"  # every file the probe creates has a title starting with this
+LIVE_TITLE = "GAWE live test"  # and every file the live file tests attach (S6)
+SAMPLE_TITLE = "GAWE sample {contract_id}"  # the seeded file (seed_files.apex)
+
+
+class FileChanges(Protocol):
+    """An admin's changes to contract files, which GAWE's own credential can't make. Live, the
+    owner's own session (M37 S6); offline, the fake's hooks."""
+
+    def org_id(self) -> str:
+        """Which org the changes go to. The probe refuses to change anything unless it's the
+        org GAWE's credential reads."""
+        ...
+
+    def attach(self, contract_id: str, data: bytes, file_type: str, title: str) -> str:
+        """A new file linked to the contract; returns its ContentDocument id."""
+        ...
+
+    def new_version(self, document_id: str, data: bytes) -> object: ...
+
+    def link(self, contract_id: str, document_id: str) -> None: ...
+
+    def unlink(self, contract_id: str, document_id: str) -> None: ...
+
+    def linked_titles(self, contract_id: str) -> dict[str, str]:
+        """The files linked to the contract, by id, with their titles."""
+        ...
+
+    def named(self, contract_id: str) -> str | None:
+        """The contract's `Gawe_Document_Id__c`."""
+        ...
+
+    def name(self, contract_id: str, document_id: str | None) -> None: ...
+
+    def delete(self, document_id: str) -> None: ...
+
+
+def _why(exc: Exception) -> str:
+    """The error's type and what it said: what the owner needs to fix a failed cleanup step.
+    Messages here come from GAWE's own code or the `sf` CLI, never a token."""
+    said = " ".join(str(exc).split())[:300]
+    return f"{type(exc).__name__}: {said}" if said else type(exc).__name__
+
+
+def cleanup_probe_files(
+    files: FileChanges,
+    contracts: tuple[str, ...],
+    titles: tuple[str, ...] = (PROBE_TITLE, LIVE_TITLE),
+) -> list[str]:
+    """The standalone cleanup, for a probe run or live test that couldn't finish its own:
+    deletes every file linked to these contracts whose title starts with one of `titles`, and
+    where a contract's field names one (or a file no longer linked to it, such as a probe file
+    already deleted), names the seeded sample again (or nothing, without exactly one). Each
+    step is tried on its
+    own; returns what it couldn't do. A probe file linked to no contract isn't found here."""
+    problems: list[str] = []
+    for contract_id in contracts:
+        try:
+            linked = files.linked_titles(contract_id)
+        except Exception as exc:  # noqa: BLE001 - report it and go on with the next contract
+            problems.append(f"{contract_id}: listing its files failed ({_why(exc)})")
+            continue
+        probe = [d for d, t in linked.items() if t.startswith(titles)]
+        try:
+            named = files.named(contract_id)
+            if named in probe or (named is not None and named not in linked):
+                sample = [
+                    d
+                    for d, t in linked.items()
+                    if t == SAMPLE_TITLE.format(contract_id=contract_id)
+                ]
+                files.name(contract_id, sample[0] if len(sample) == 1 else None)
+        except Exception as exc:  # noqa: BLE001
+            problems.append(f"{contract_id}: restoring its named file failed ({_why(exc)})")
+        for document_id in probe:
+            try:
+                files.delete(document_id)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"{document_id}: deleting failed ({_why(exc)})")
+    return problems
 
 
 @dataclass
@@ -43,12 +140,16 @@ class Probe:
     checks: list[tuple[str, bool]] = field(default_factory=list)
     evidence: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    not_tested: str | None = None  # why it couldn't run; nothing is declared from it
+    cleanup_needed: list[str] = field(default_factory=list)  # left for the cleanup command
 
     def check(self, name: str, ok: bool) -> None:
         self.checks.append((name, bool(ok)))
 
     @property
     def result(self) -> Result:
+        if self.not_tested is not None and self.error is None and not self.checks:
+            return "not_tested"
         if self.error is not None or not self.checks:
             return "fail"
         return "pass" if all(ok for _, ok in self.checks) else "fail"
@@ -60,6 +161,8 @@ class Probe:
             "checks": [{"check": name, "ok": ok} for name, ok in self.checks],
             "evidence": self.evidence,
             "error": self.error,
+            **({"reason": self.not_tested} if self.not_tested else {}),
+            **({"cleanup_needed": self.cleanup_needed} if self.cleanup_needed else {}),
         }
 
 
@@ -68,8 +171,17 @@ def _key() -> str:
 
 
 class Prober:
-    def __init__(self, clm: SalesforceCLM, faults: FaultTransport, contract: str = CONTRACT):
+    def __init__(
+        self,
+        clm: SalesforceCLM,
+        faults: FaultTransport,
+        contract: str = CONTRACT,
+        *,
+        files: FileChanges | None = None,
+        other_contract: str = OTHER_CONTRACT,
+    ) -> None:
         self.clm, self.faults, self.contract = clm, faults, contract
+        self.files, self.other_contract = files, other_contract
 
     # -- helpers -------------------------------------------------------------------------------
 
@@ -217,6 +329,117 @@ class Prober:
 
         return self._run("reversible", body)
 
+    def document_bound(self) -> Probe:
+        files = self.files
+        if files is None:
+            probe = Probe(DOCUMENT_PROBE)
+            probe.not_tested = (
+                "changing a contract's files needs an admin's rights, which GAWE's credential "
+                "doesn't have; run it with the owner's session (M37 S6)"
+            )
+            return probe
+        probe = Probe(DOCUMENT_PROBE)
+        contract, other = self.contract, self.other_contract
+        created: list[str] = []  # every file the probe made, until its delete succeeds
+        original: list[str | None] = []
+
+        def attach(contract_id: str, purpose: str) -> str:
+            document_id = files.attach(
+                contract_id, f"GAWE probe: {purpose}.".encode(), "TEXT", f"{PROBE_TITLE} {purpose}"
+            )
+            created.append(document_id)
+            return document_id
+
+        def delete(document_id: str) -> None:
+            files.delete(document_id)
+            created.remove(document_id)
+
+        def case(p: Probe, name: str, change: Callable[[], object]) -> None:
+            bound = self.revision()
+            change()
+            moved = self.revision()
+            key = _key()
+            try:
+                self.write("low", key, bound)
+                refused = False
+            except ConnectorError as exc:
+                refused = exc.code == "record_changed"
+            p.evidence[name] = {"bound": bound, "after": moved}
+            p.check(f"{name}: the revision moved", moved > bound)
+            p.check(f"{name}: a write prepared before it is refused", refused)
+            p.check(f"{name}: nothing was logged under its key", self.operations_for(key) == 0)
+
+        def refusal() -> str | None:
+            try:
+                self.clm.documents.choose(contract)
+            except SourceError as exc:
+                return exc.code
+            return None
+
+        def body(p: Probe) -> None:
+            if self.clm.org is None:
+                self.clm.check_org()
+            if org_identity(files.org_id()) != self.clm.org:  # before any change
+                raise ConnectorError("file_changes_target_mismatch")
+            original.append(files.named(contract))
+            named = attach(contract, "the contract's file")
+            files.name(contract, named)
+            p.check("the probe's file is chosen", refusal() is None)
+            case(p, "a new version", lambda: files.new_version(named, b"GAWE probe: v2."))
+            # Each case changes one thing: these files exist before the case that uses them.
+            spare = attach(other, "another file")
+            elsewhere = attach(other, "another contract's file")
+            case(p, "an existing file linked", lambda: files.link(contract, spare))
+            case(p, "the named file moved", lambda: files.name(contract, spare))
+            case(p, "a link removed", lambda: files.unlink(contract, spare))
+            p.check("an unlinked named file is refused", refusal() == "document_not_linked")
+            files.name(contract, named)
+            case(
+                p,
+                "the named file is another contract's",
+                lambda: files.name(contract, elsewhere),
+            )
+            p.check("another contract's file is refused", refusal() == "document_not_linked")
+            case(p, "the name cleared", lambda: files.name(contract, None))
+            p.check("an unnamed contract is refused", refusal() == "document_not_named")
+            files.name(contract, named)
+            case(p, "the named file deleted", lambda: delete(named))
+
+        try:
+            body(probe)
+        except (ConnectorError, SalesforceError) as exc:
+            probe.error = getattr(exc, "code", type(exc).__name__)
+        except SfCliError as exc:  # the owner's session failed a change: say which
+            probe.error = f"sf_cli: {exc}"
+        finally:
+            probe.cleanup_needed = self._leave_as_found(files, original, created)
+        if probe.cleanup_needed:
+            probe.check("the files were left as found", False)
+        return probe
+
+    def _leave_as_found(
+        self, files: FileChanges, original: list[str | None], created: list[str]
+    ) -> list[str]:
+        """Puts the field back and deletes the probe's files, each step on its own; returns
+        what's left for `cleanup_probe_files`."""
+        problems: list[str] = []
+        if original:
+            try:
+                if files.named(self.contract) != original[0]:
+                    files.name(self.contract, original[0])
+            except Exception as exc:  # noqa: BLE001 - try the rest, then report
+                problems.append(f"{self.contract}: restoring its named file failed ({_why(exc)})")
+        for document_id in list(created):
+            try:
+                files.delete(document_id)
+                created.remove(document_id)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"{document_id}: deleting failed ({_why(exc)})")
+        # A file created whose id never came back (a reply GAWE couldn't read) isn't in
+        # `created`; find it by its title, as the standalone cleanup would.
+        problems += cleanup_probe_files(files, (self.contract, self.other_contract), (PROBE_TITLE,))
+        return problems
+
     def run_all(self) -> list[Probe]:
         before = self.rating()
         try:
@@ -225,6 +448,7 @@ class Prober:
                 self.authoritative_readback(),
                 self.conditional_write(),
                 self.reversible(),
+                self.document_bound(),
             ]
         finally:
             if self.rating() != before:  # leave the contract as found

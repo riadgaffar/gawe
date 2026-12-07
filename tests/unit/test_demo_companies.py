@@ -191,3 +191,16 @@ def test_the_api_in_demo_mode_names_people_from_the_token_file(
     assert [(p["name"], p["email"]) for p in found] == [
         ("Bob (Careful Co., legal reviewer)", f"{bob.key}@demo.example")
     ]
+
+
+def test_the_tamper_fixture_never_uses_the_configured_contract_system(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the demo against Salesforce, the fixture's scratch run stays on its own mock: it
+    must not read or rate the real C-1004 (found in M37 S6's browser check)."""
+    monkeypatch.setenv("GAWE_CLM", "salesforce")
+    monkeypatch.setenv("GAWE_CONTRACT_DOCUMENTS", "source")
+    for name in ("GAWE_SF_INSTANCE_URL", "GAWE_SF_CLIENT_ID", "GAWE_SF_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)  # any use of Salesforce would fail
+    fixture = fixtures.build(signer())
+    assert fixture.run.status.value == "completed" and fixture.run.document_ref is None

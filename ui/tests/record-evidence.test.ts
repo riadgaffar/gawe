@@ -113,3 +113,37 @@ test("absent or mismatched evidence never means unchanged, including old API res
   assert.equal(refusalCardModel({...step, error: "other"}), null);
 });
 
+
+const FILE = { run_document_id: "069A", run_version_id: "068A", observed_at: "2026-12-06T21:23:05Z" };
+
+test("a refusal says when the contract's file changed after the run read it (M37)", () => {
+  const card = recordCardModel(evidence(target({state: "unchanged"}), {document: {
+    ...FILE, state: "changed", current_document_id: "069A", current_version_id: "068B", reason: null,
+  }}), HASH)!;
+  assert.match(card.document!.status, /file changed after this run read it/);
+  assert.match(card.document!.timing, /Read after refusal at 2026-12-06T21:23:05Z/);
+  assert.deepEqual(card.document!.rows, [
+    {label: "Document id", read: "069A", now: "069A"},
+    {label: "Version id", read: "068A", now: "068B"},
+  ]);
+});
+
+test("an unchanged file is said plainly, and an unreadable one says why", () => {
+  const same = recordCardModel(evidence(target(), {document: {
+    ...FILE, state: "unchanged", current_document_id: "069A", current_version_id: "068A", reason: null,
+  }}), HASH)!;
+  assert.match(same.document!.status, /didn't cause this refusal/);
+  const unknown = recordCardModel(evidence(target(), {document: {
+    ...FILE, state: "unavailable", current_document_id: null, current_version_id: null, reason: "document_not_named",
+  }}), HASH)!;
+  assert.match(unknown.document!.status, /couldn't be read after the refusal/);
+  assert.equal(unknown.document!.rows[1]!.now, "Unavailable");
+});
+
+test("no file section without a refusal or without a file", () => {
+  assert.equal(recordCardModel(evidence(), HASH)!.document, null);
+  const approval = recordCardModel(evidence(target({state: "captured", observation: null, rows: []}), {code: null, document: {
+    ...FILE, state: "changed", current_document_id: "069A", current_version_id: "068B", reason: null,
+  }}), HASH)!;
+  assert.equal(approval.document, null);
+});

@@ -21,9 +21,27 @@ from typing import Any, ClassVar
 
 from gawe.connectors.base import ConnectorError, FaultInjector, Ledger
 from gawe.connectors.credentials import Credential, authorize
+from gawe.connectors.mock_documents import FIELD, MockDocuments
 from gawe.connectors.mock_operations import MockDatabase, MockOperations, operations_table
 from gawe.connectors.mock_records import VersionedRecords, records_table
 from gawe.core.guarantees import EVERY_WRITE
+
+# M37: C-1004 has no sample file of its own; it gets this generated agreement.
+C1004_TEXT = (
+    b"C-1004 synthetic agreement. The supplier provides services. Liability is capped "
+    b"at fees paid in the preceding twelve months. "
+    b"Either party may terminate on notice."
+)
+
+
+def sample_documents(samples: Path) -> dict[str, tuple[bytes, str]]:
+    """Each sample contract's file and its type label: the same files the Salesforce seed
+    attaches (M37)."""
+    files = {
+        path.name.split("_", 1)[0]: (path.read_bytes(), "markdown")
+        for path in sorted(samples.glob("C-*.md"))
+    }
+    return {**files, "C-1004": (C1004_TEXT, "text")}
 
 
 class MockCLM:
@@ -37,6 +55,8 @@ class MockCLM:
     # The contract's current rating (M26). get_contract leaves these out: what a tool reads about
     # a contract is unchanged, and the rating reaches GAWE only through trusted preparation.
     RATING_FIELDS: ClassVar[tuple[str, str]] = ("risk_level", "risk_summary")
+    # M37: the name a run's document reference gives this system.
+    DOCUMENT_SYSTEM: ClassVar[str] = "mock_clm"
 
     def authorize(self, credential: Credential, operation: str) -> None:
         authorize(self, credential, operation)
@@ -68,6 +88,7 @@ class MockCLM:
             self.database, "contracts", missing="contract_not_found", normalize=str
         )
         self.contracts.seed(contracts.items())
+        self.documents = MockDocuments(self.contracts)
         self._ledger = ledger
         self.faults = FaultInjector()
         self.operations = MockOperations(
@@ -83,12 +104,14 @@ class MockCLM:
     @classmethod
     def from_seed(cls, seed_file: Path, ledger: Ledger) -> "MockCLM":
         data = json.loads(seed_file.read_text(encoding="utf-8"))
-        return cls({c["contract_id"]: c for c in data["contracts"]}, ledger)
+        clm = cls({c["contract_id"]: c for c in data["contracts"]}, ledger)
+        clm.documents.seed = sample_documents(seed_file.parent)
+        return clm
 
     def get_contract(self, contract_id: str) -> dict[str, Any]:
         self.faults.check()
         record, _ = self.contracts.get(contract_id)
-        contract = {k: v for k, v in record.items() if k not in self.RATING_FIELDS}
+        contract = {k: v for k, v in record.items() if k not in (*self.RATING_FIELDS, FIELD)}
         return {**contract, **self.output_overrides.get(contract_id, {})}
 
     def current_contract(self, contract_id: str) -> tuple[dict[str, Any], str]:
@@ -113,6 +136,9 @@ class MockCLM:
     ) -> str:
         """Test hook: another actor changes the contract. Returns the new revision."""
         return self.contracts.replace(contract_id, fields, remove=remove)
+
+    def contract_ids(self) -> list[str]:
+        return sorted(self.contracts.all())
 
     def deal_values(self) -> dict[str, float]:
         """Every contract's deal value, from the contract system (never from a document)."""

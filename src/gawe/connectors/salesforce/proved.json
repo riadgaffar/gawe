@@ -3,14 +3,17 @@
     "plain_rest_conditional_write": "not_tested"
   },
   "contract": "C-1004",
-  "git_commit": "9716aa97f4ba821bb1375d6101b6c92846d96a49",
+  "git_commit": "eefd7ad7bc7603e816ab9f44aa7320ca764135fd",
   "guarantees": {
     "authoritative_readback": "pass",
     "conditional_write": "pass",
+    "document_bound": "pass",
     "idempotent_by_key": "pass",
     "reversible": "pass"
   },
+  "org": "sha256:a945c034d1651c8d5805604ad7b9cb66f6f93c307b10b0cda2f71860251f95d7",
   "org_check": "Developer Edition",
-  "run": "20261201T035956Z-connector-probes",
+  "probe_version": "gawe.salesforce.probes.v2",
+  "run": "20261206T203620Z-connector-probes",
   "system": "salesforce"
 }

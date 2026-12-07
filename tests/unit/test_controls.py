@@ -26,6 +26,7 @@ ROUTES = {
     ("GET", "/v1/me"),
     ("GET", "/v1/tools"),
     ("GET", "/v1/profiles"),  # the profiles runs may be started with
+    ("GET", "/v1/profile-inputs"),  # read-only document input modes for people
     ("POST", "/v1/runs"),  # starts a run
     ("GET", "/v1/runs"),
     ("GET", "/v1/runs/{run_id}"),

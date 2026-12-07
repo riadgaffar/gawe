@@ -138,6 +138,39 @@ class SalesforceClient:
             records += data.get("records", [])
         return [{k: v for k, v in r.items() if k != "attributes"} for r in records]
 
+    def download(self, path: str, *, max_bytes: int) -> bytes | None:
+        """A file's bytes, streamed and stopped past `max_bytes`, whatever size the org reported:
+        returns None when it's over. Retried like a read; a refusal raises SalesforceError."""
+        for attempt in range(READ_ATTEMPTS):
+            try:
+                return self._download_once(path, max_bytes)
+            except SalesforceUnavailable:
+                if attempt == READ_ATTEMPTS - 1:
+                    raise
+                self._sleep(0.5 * 2**attempt)
+        raise SalesforceUnavailable("download_failed")  # pragma: no cover - returns or raises
+
+    def _download_once(self, path: str, max_bytes: int) -> bytes | None:
+        for attempt in range(2):
+            try:
+                with self._http.stream("GET", path, headers=self._headers()) as response:
+                    self.last_request_id = _request_id(response)
+                    if response.status_code == 401 and attempt == 0:
+                        self._token = None  # one new token, as for any call
+                        continue
+                    if response.status_code != 200:
+                        raise self._fail(response, "download_failed")
+                    chunks, total = [], 0
+                    for chunk in response.iter_bytes():
+                        total += len(chunk)
+                        if total > max_bytes:
+                            return None  # closed here: the rest is never read
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+            except httpx.HTTPError:
+                raise SalesforceUnavailable("unreachable") from None
+        raise SalesforceError("download_failed", status=401)
+
     def get_apex(self, path: str) -> Any:
         """A read from one of GAWE's Apex endpoints, retried like any read."""
         return self._read(f"/services/apexrest/{path.lstrip('/')}")

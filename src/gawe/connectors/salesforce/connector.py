@@ -15,7 +15,9 @@ Each operation is read back by that key from `Gawe_Rating_Operation__c`.
 contract review makes every write here prepare-only until then (M22).
 """
 
+import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -26,6 +28,7 @@ from gawe.connectors.base import ConnectorError
 from gawe.connectors.credentials import Credential, authorize
 from gawe.connectors.salesforce.client import SalesforceClient, SalesforceError, soql_literal
 from gawe.connectors.salesforce.config import SalesforceConfigError
+from gawe.connectors.salesforce.documents import SYSTEM, SalesforceDocuments
 from gawe.core.record_changes import SnapshotSpec
 
 # The Apex endpoints GAWE ships (connectors/salesforce/force-app, M31 S2, S3), by version.
@@ -66,13 +69,47 @@ def load_proof(path: Path = PROOF_FILE) -> dict[str, Any] | None:
     return proof if isinstance(proof, dict) else None
 
 
+# M37 D8: the probe showing every file change moves the contract's revision. Without it, startup
+# in Salesforce mode refuses: a rating with no checked document has nothing safe to prepare.
+DOCUMENT_PROBE = "document_bound"
+# Which probes a proof ran (M37): a proof from an earlier set of probes declares nothing.
+PROBE_VERSION = "gawe.salesforce.probes.v2"
+_ORG_ID = re.compile(r"^00D[A-Za-z0-9]{12}(?:[A-Za-z0-9]{3})?$")
+
+
+def org_identity(organization_id: str) -> str:
+    """A stable name for one org that doesn't publish it: a hash of its 15-character id."""
+    return "sha256:" + hashlib.sha256(organization_id[:15].encode()).hexdigest()
+
+
+def proof_applies(proof: Mapping[str, Any] | None, org: str | None) -> bool:
+    """A proof counts only in the org it was recorded in (M37), from a checked org, by the
+    current probes. Org type alone isn't enough: two Developer Edition orgs look the same."""
+    return bool(
+        proof
+        and org
+        and proof.get("org_check") is not None
+        and proof.get("org") == org
+        and proof.get("probe_version") == PROBE_VERSION
+    )
+
+
+def document_bound_proved(proof: Mapping[str, Any] | None, org: str | None) -> bool:
+    if not proof_applies(proof, org):
+        return False
+    assert proof is not None
+    return dict(proof.get("guarantees", {})).get(DOCUMENT_PROBE) == "pass"
+
+
 def proved_guarantees(
-    proof: Mapping[str, Any] | None,
+    proof: Mapping[str, Any] | None, org: str | None
 ) -> dict[tuple[str, str], frozenset[str]]:
     """What each rating tool version may declare: the guarantees it relies on that the recorded
-    run passed. Nothing without a proof; nothing from a run in an org that wasn't checked."""
-    if not proof or proof.get("org_check") is None:
+    run passed. Nothing without a proof; nothing from an org that wasn't checked, from another
+    org (`org` is this org's `org_identity`), or from an earlier set of probes."""
+    if not proof_applies(proof, org):
         return {}
+    assert proof is not None
     passed = {g for g, result in dict(proof.get("guarantees", {})).items() if result == "pass"}
     declared = {
         tool: frozenset(g for g in wanted if g in passed)
@@ -144,12 +181,21 @@ class SalesforceCLM:
     }
     RATING_FIELDS: ClassVar[tuple[str, str]] = ("risk_level", "risk_summary")
 
+    DOCUMENT_SYSTEM: ClassVar[str] = SYSTEM
+
     def __init__(
         self,
         client: SalesforceClient,
         guarantees: Mapping[tuple[str, str], frozenset[str]] | None = None,
+        *,
+        document_bound: bool = False,
     ) -> None:
         self.client = client
+        # M37: this org's identity, once `check_org` has asked it (see `org_identity`).
+        self.org: str | None = None
+        # M37: whether the recorded probe run showed file changes move the revision (D8).
+        self.document_bound = document_bound
+        self.documents = SalesforceDocuments(client)
         # What the probes proved for this org (S4). Empty: every write here is prepare-only.
         self.GUARANTEES: Mapping[tuple[str, str], frozenset[str]] = dict(guarantees or {})
         self.operations = _Operations(client)
@@ -160,8 +206,14 @@ class SalesforceCLM:
     def from_proof(
         cls, client: SalesforceClient, proof: Mapping[str, Any] | None = None
     ) -> "SalesforceCLM":
-        """The connector declaring what the recorded probe run proved (`proved.json`)."""
-        return cls(client, guarantees=proved_guarantees(proof if proof else load_proof()))
+        """The connector declaring what the recorded probe run proved (`proved.json`) in this
+        org. It asks the org what it is first (`check_org`), which also refuses production."""
+        proof = proof if proof else load_proof()
+        clm = cls(client)
+        clm.check_org()
+        clm.GUARANTEES = proved_guarantees(proof, clm.org)
+        clm.document_bound = document_bound_proved(proof, clm.org)
+        return clm
 
     def authorize(self, credential: Credential, operation: str) -> None:
         authorize(self, credential, operation)
@@ -177,6 +229,12 @@ class SalesforceCLM:
             ) from None
         kind = reply.get("organization_type") if isinstance(reply, dict) else None
         sandbox = reply.get("is_sandbox") if isinstance(reply, dict) else None
+        org_id = reply.get("organization_id") if isinstance(reply, dict) else None
+        if not isinstance(org_id, str) or not _ORG_ID.match(org_id):
+            raise SalesforceConfigError(
+                "the org didn't say which org it is; deploy the current GaweOrgEndpoint (M37)"
+            )
+        self.org = org_identity(org_id)
         if sandbox is True:
             return f"sandbox ({kind})"
         if sandbox is False and kind in SAFE_ORG_TYPES:
@@ -216,6 +274,12 @@ class SalesforceCLM:
     def contract_version(self, contract_id: str) -> str:
         _, revision = self.current_contract(contract_id)
         return revision
+
+    def contract_ids(self) -> list[str]:
+        """Every Contract with a GAWE id that GAWE's credential can query (M37 D10)."""
+        return sorted(
+            {str(r["Gawe_Contract_Id__c"]) for r in self._select("Gawe_Contract_Id__c != null")}
+        )
 
     def deal_values(self) -> dict[str, float]:
         """Every GAWE contract's deal value, from the org (never from a document)."""

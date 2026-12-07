@@ -51,11 +51,24 @@ class RecordTargetView(View):
     rows: tuple[FieldChange, ...] = ()
 
 
+class DocumentChangeView(View):
+    """M37: the file the run read against the one its contract pointed at after the refusal."""
+
+    state: Literal["changed", "unchanged", "unavailable"]
+    run_document_id: str
+    run_version_id: str
+    current_document_id: str | None = None
+    current_version_id: str | None = None
+    reason: str | None = None  # why the current file couldn't be read (a refusal code)
+    observed_at: datetime
+
+
 class RecordEvidenceView(View):
     action_hash: str
     code: Literal["record_changed", "event_changed"] | None = None
     coverage: Literal["complete", "partial", "unavailable"] = "unavailable"
     records: tuple[RecordTargetView, ...] = ()
+    document: DocumentChangeView | None = None
 
 
 class VerificationView(View):
@@ -124,11 +137,29 @@ class StepView(View):
     decision: DecisionView | None = None
 
 
+class DocumentRefView(View):
+    """M37: which document version a run read. Ids, a hash, sizes and marks; never text."""
+
+    system: str
+    document_id: str
+    version_id: str
+    sha256: str
+    byte_size: int
+    file_type: str
+    pages: int | None
+    hidden_chars: int
+    hidden_exact: bool
+    tracked_changes: bool
+
+
 class RunView(View):
     run_id: str
     objective: str
     profile: str
     source_id: str | None = None
+    # M37: which version of the source's document the run read (ids, hash, marks; no text).
+    # Set only for a run started from a source.
+    source_version: DocumentRefView | None = None
     # M29: set only for a run under the scripted demo model: "honest" or "fooled".
     model_mode: str | None = None
     # M30: the settings version every decision in the run reads (none for a run before M30).

@@ -1,5 +1,6 @@
 // The demo's view helpers (M29). Pure, so they run under the plain Node test runner.
-import type { DemoCompany, DemoInfo, DemoPerson } from "./api-types.ts";
+import type { DemoCompany, DemoInfo, DemoPerson, ProfileInputs } from "./api-types.ts";
+import { inputMode } from "./document-view.ts";
 
 /** The label shown wherever a run's model is shown; null for a run under a real model. */
 export function modelLabel(mode: string | null | undefined): string | null {
@@ -50,4 +51,18 @@ export function readSignIn(raw: string): Record<string, string> {
     out[key] = token;
   }
   return out;
+}
+
+/** How a scene's run gets its contract (M37). With the contract system as the source (always
+ * for Salesforce), the run names the contract, taken from the sample's file name
+ * (`C-1001_northwind_msa.md`), and the server reads that contract's own file; otherwise the
+ * sample's text is uploaded. */
+export function sceneInput(
+  document: string,
+  modes: ProfileInputs | null,
+): { source_id: string } | { upload: string } {
+  if (inputMode("contract_review", modes) === "source") {
+    return { source_id: document.split("_", 1)[0] ?? document };
+  }
+  return { upload: document };
 }

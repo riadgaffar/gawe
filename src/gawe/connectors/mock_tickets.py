@@ -10,6 +10,7 @@ scoped to a tenant. Sample tickets are inserted the first time the system is rea
 connector writes nothing to disk.
 """
 
+import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable
@@ -18,7 +19,7 @@ from pathlib import Path
 from typing import Literal
 
 from gawe.connectors.mock_operations import MockDatabase
-from gawe.core.sources import SourceError
+from gawe.core.sources import Document, SourceError, text_document
 
 Channel = Literal["portal", "email", "public_form"]
 Status = Literal["open", "closed", "cancelled"]
@@ -120,10 +121,14 @@ class MockTickets:
 
     # -- DocumentSource ---------------------------------------------------------------------------
 
-    def fetch(self, tenant_id: str, source_id: str) -> str:
+    def fetch(self, tenant_id: str, source_id: str) -> Document:
+        """The ticket's body. A ticket's text never changes after filing, so its version is the
+        body's hash (M37: the run records which version it read)."""
         try:
-            return self.get(tenant_id, source_id).body
+            body = self.get(tenant_id, source_id).body
         except SourceError:
             raise
         except Exception as exc:  # noqa: BLE001 - an unreadable ticket fails closed
             raise SourceError("source_unreadable") from exc
+        version = hashlib.sha256(body.encode("utf-8")).hexdigest()[:32]
+        return text_document("tickets", source_id, version, body)

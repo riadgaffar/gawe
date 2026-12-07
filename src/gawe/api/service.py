@@ -24,6 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from uuid import uuid4
 
 from gawe.api import trace as step_trace
 from gawe.api.auth import Identity
@@ -34,6 +35,7 @@ from gawe.api.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    TooManyRequestsError,
 )
 from gawe.api.record_evidence import RecordPresenter
 from gawe.api.schemas import (
@@ -45,6 +47,7 @@ from gawe.api.schemas import (
     CheckView,
     DecisionView,
     DifferenceView,
+    DocumentRefView,
     EventsPage,
     FreeTextFieldView,
     HandoffMarkView,
@@ -80,6 +83,12 @@ from gawe.core.approvals import (
     step_decision,
 )
 from gawe.core.audit import AnchorPoint, AuditLog
+from gawe.core.document_attempts import (
+    AttemptStore,
+    DocumentAttempt,
+    InMemoryAttemptStore,
+    Outcome,
+)
 from gawe.core.fields import FREE_TEXT_LABEL, difference, fields, length
 from gawe.core.maintenance import MaintenanceStore, run_target
 from gawe.core.models import AuditEvent
@@ -103,8 +112,9 @@ from gawe.core.review import (
 )
 from gawe.core.runs import MODEL_MODES, SOURCE_ID_PATTERN, RunNotFoundError, RunRecord, RunStore
 from gawe.core.settings_versions import SettingsVersion
-from gawe.core.sources import DocumentSource, SourceError
+from gawe.core.sources import BUSY, COVERAGE_CODES, DocumentRef, DocumentSource, SourceError
 from gawe.core.statemachine import RUN_TERMINAL, RunStatus, StepStatus
+from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.verification import READBACK_KIND
 from gawe.engine.orchestrator import HandoffError, Orchestrator, RunBusyError
 from gawe.engine.recovery import resume_interrupted
@@ -123,6 +133,11 @@ _HANDOFF_SCAN_LIMIT = 500  # waiting runs read per listing, across tenants, olde
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _bounded(code: str) -> str:
+    """A metric label from a source's code: known words only, so labels stay a small set."""
+    return code if re.fullmatch(r"[a-z_]{1,40}", code) else "other"
 
 
 @dataclass(frozen=True)
@@ -154,6 +169,8 @@ class ApiService:
         maintenance_runner: MaintenanceRunner | None = None,
         reviews: ReviewStore | None = None,
         sources: Mapping[str, DocumentSource] | None = None,
+        attempts: AttemptStore | None = None,
+        telemetry: Telemetry | None = None,
         checked_not_enforced: Mapping[tuple[str, str], tuple[str, ...]] | None = None,
         executions: ExecutionStore | None = None,
         signer: PolicySigner | None = None,
@@ -184,6 +201,8 @@ class ApiService:
         self._maintenance = maintenance
         self._reviews = reviews or InMemoryReviewStore()
         self._sources = dict(sources or {})
+        self._attempts = attempts or InMemoryAttemptStore()
+        self._telemetry = telemetry or NoopTelemetry()
         self._clock = clock
         self.maintenance_runner = maintenance_runner
 
@@ -208,6 +227,13 @@ class ApiService:
         return sorted(self._profiles - {"undo", "settings"})
 
     # -- runs -----------------------------------------------------------------------------
+
+    def profile_inputs(self, who: Identity) -> dict[str, str]:
+        """How each public profile gets its document; no record ids or document content."""
+        return {
+            profile: "source" if profile in self._sources else "upload"
+            for profile in self.list_profiles(who)
+        }
 
     def start_run(
         self,
@@ -236,6 +262,7 @@ class ApiService:
         source = self._sources.get(profile)
         if source is None and source_id is not None:
             raise BadRequestError("this profile does not read from a source record")
+        document_ref: DocumentRef | None = None
         if source is not None:
             if document is not None:
                 raise BadRequestError("this profile reads its document from its source record")
@@ -244,9 +271,15 @@ class ApiService:
             if re.fullmatch(SOURCE_ID_PATTERN, source_id) is None:
                 raise BadRequestError("source_id is malformed")
             try:
-                document = source.fetch(who.tenant_id, source_id)
+                fetched = source.fetch(who.tenant_id, source_id)
             except SourceError as exc:
+                self._refused_document(who, profile, source_id, exc.code)
+                if exc.code == BUSY:
+                    raise TooManyRequestsError(
+                        "documents are being read; try again shortly", retry_after=5
+                    ) from None
                 raise BadRequestError(f"source record unavailable: {exc.code}") from None
+            document, document_ref = fetched.text, fetched.ref
         if document is not None and len(document) > self._limits.max_document_chars:
             raise BadRequestError(
                 f"document is longer than {self._limits.max_document_chars} characters"
@@ -260,12 +293,51 @@ class ApiService:
                 profile=profile,
                 document=document,
                 source_id=source_id,
+                document_ref=document_ref,
                 model_mode=model_mode,  # checked above
             )
         except ValueError as exc:
             raise BadRequestError(str(exc)) from exc
+        if source_id is not None:
+            self._record_attempt(who, profile, source_id, "accepted", run_id=run.run_id)
         self.kick(run.run_id)
         return self._run_view(run)
+
+    def _refused_document(self, who: Identity, profile: str, source_id: str, code: str) -> None:
+        """M37 D10: a refusal about the document counts in coverage; anything else (busy, an
+        outage, no such record) only in telemetry, by code."""
+        if code in COVERAGE_CODES:
+            self._record_attempt(who, profile, source_id, "refused", code=code)
+        else:
+            self._telemetry.count(
+                "gawe.document.attempts", outcome="not_counted", code=_bounded(code)
+            )
+
+    def _record_attempt(
+        self,
+        who: Identity,
+        profile: str,
+        source_id: str,
+        outcome: Outcome,
+        *,
+        code: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        self._attempts.add(
+            DocumentAttempt(
+                attempt_id=str(uuid4()),
+                tenant_id=who.tenant_id,
+                profile=profile,
+                source_id=source_id,
+                outcome=outcome,
+                code=code,
+                run_id=run_id,
+                acting_user_id=who.user_id,
+                created_at=self._clock(),
+            )
+        )
+        # Bounded labels only: ids stay in the database, never in metrics.
+        self._telemetry.count("gawe.document.attempts", outcome=outcome, code=code or "none")
 
     # -- settings (M30) -------------------------------------------------------------------------
 
@@ -817,6 +889,11 @@ class ApiService:
             objective=run.objective,
             profile=run.profile,
             source_id=run.source_id,
+            source_version=(
+                DocumentRefView(**run.document_ref.model_dump())
+                if run.document_ref is not None
+                else None
+            ),
             model_mode=run.model_mode,
             settings_version=run.settings_version,
             status=run.status.value,

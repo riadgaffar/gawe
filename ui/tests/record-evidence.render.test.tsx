@@ -127,3 +127,15 @@ test("no record card is rendered for an action without record evidence", () => {
   const { container } = render(<RecordEvidenceCard card={null} />);
   expect(container).toBeEmptyDOMElement();
 });
+
+test("a file change shows what the run read beside what the contract points at now (M37)", () => {
+  show(evidence(target(), { document: {
+    state: "changed", run_document_id: "069A", run_version_id: "068A",
+    current_document_id: "069A", current_version_id: "068B", reason: null,
+    observed_at: "2026-12-06T21:23:05Z",
+  } }));
+  const file = screen.getByRole("region", { name: "The contract's file" });
+  expect(within(file).getByText(/file changed after this run read it/)).toBeVisible();
+  expect(within(file).getAllByRole("columnheader").map(n => n.textContent)).toEqual(["", "This run read", "After the refusal"]);
+  expect(cells("Version id")).toEqual(["068A", "068B"]);
+});

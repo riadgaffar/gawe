@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from gawe.api.wiring import AppBundle
+from gawe.apps.contract_review.documents import ContractSource, DocumentBinding
 from gawe.apps.contract_review.email_preparation import EmailPreparer
 from gawe.apps.contract_review.reader_schema import PROFILE
 from gawe.apps.contract_review.record_preparation import (
@@ -125,6 +126,7 @@ def bundle(
     email: MockEmail | None = None,
     clm: ContractSystem | None = None,
     settings: TenantSettings | None = None,
+    documents: str | None = None,
 ) -> AppBundle:
     """The app. `settings` default to `GAWE_TENANT_SETTINGS` over `DEFAULT_SETTINGS`.
 
@@ -138,6 +140,7 @@ def bundle(
     directory = demo_dir or Path(os.environ.get("GAWE_DEMO_DIR", ".demo-data"))
     ledger = Ledger(directory / "ledger.jsonl")
     clm = clm or contract_system(ledger)
+    binding, source = document_wiring(clm, documents)
     mail_directory = MockDirectory.from_seed(
         directory, Path(__file__).parents[2] / "connectors/seeds/directory.json"
     )
@@ -154,10 +157,20 @@ def bundle(
     assert mail.server is not None
     return AppBundle(
         manifests=MANIFESTS,
-        refusal_observers=refusal_observers(clm, MANIFESTS),
+        refusal_observers=refusal_observers(
+            clm, MANIFESTS, document=binding.current if binding else None
+        ),
         tools=implementations(clm, mail, esign),
         readbacks=readbacks(clm, esign, mail),
-        preparers=preparers(clm, mail_directory),
+        preparers=preparers(clm, mail_directory, binding),
+        sources={PROFILE_NAME: source} if source is not None else {},
+        source_arguments={
+            "clm.get_contract": "contract_id",
+            "crm.write_assessment": "contract_id",
+            "crm.restore_assessment": "contract_id",
+            "esign.send_for_signature": "contract_id",
+        },
+        source_mismatch_code="wrong_contract",
         tool_scopes=TOOL_SCOPES,
         write_scopes=WRITE_SCOPES,
         guarantees={**clm.GUARANTEES, **esign.GUARANTEES, **mail.GUARANTEES},
@@ -194,6 +207,44 @@ def bundle(
 SIGNATURE = ("esign.send_for_signature", "3.0.0")
 
 
+def document_wiring(
+    clm: ContractSystem, requested: str | None = None
+) -> tuple[DocumentBinding | None, ContractSource | None]:
+    """M37 D1: where contract review's document comes from, and the preparation check.
+
+    `GAWE_CONTRACT_DOCUMENTS` (or `requested`) is `upload` or `source`. The mock defaults to
+    upload and always checks runs that did start from a source. A real system of record
+    (Salesforce) is source only: `upload` is refused, and so is starting at all unless the
+    recorded probe run proved every file change moves the contract's revision (D8)."""
+    raw = requested if requested is not None else os.environ.get("GAWE_CONTRACT_DOCUMENTS")
+    mode = (raw or "").strip().lower() or None
+    if mode not in {None, "upload", "source"}:
+        raise ValueError("GAWE_CONTRACT_DOCUMENTS must be 'upload' or 'source'")
+    files = getattr(clm, "documents", None)
+    system = str(getattr(clm, "DOCUMENT_SYSTEM", "")) or None
+    if isinstance(clm, MockCLM):
+        binding = DocumentBinding(clm.documents, system=clm.DOCUMENT_SYSTEM)
+        if mode != "source":
+            return binding, None  # the extractor (and its platform check) only when used
+        return binding, ContractSource(clm.documents, system=clm.DOCUMENT_SYSTEM)
+    if files is None or system is None:
+        if mode == "source":
+            raise ValueError("this contract system has no documents to read")
+        return None, None
+    if mode == "upload":
+        raise ValueError(
+            "this contract system reads each contract's own file; "
+            "GAWE_CONTRACT_DOCUMENTS=upload is refused with it (M37 D1)"
+        )
+    if not getattr(clm, "document_bound", False):
+        raise ValueError(
+            "refusing to start: the connector probe `document_bound` hasn't passed for this org "
+            "(run `python -m bench connector-probes salesforce --record --target-org <alias>`; "
+            "M37 D8)"
+        )
+    return DocumentBinding(files, system=system), ContractSource(files, system=system)
+
+
 def contract_system(ledger: Ledger) -> ContractSystem:
     """`GAWE_CLM`: `mock` (the default) or `salesforce` (M31; needs `GAWE_SF_*`)."""
     kind = os.environ.get("GAWE_CLM", "mock").strip().lower()
@@ -202,9 +253,9 @@ def contract_system(ledger: Ledger) -> ContractSystem:
     if kind == "salesforce":
         from gawe.connectors.salesforce import SalesforceClient, SalesforceCLM, SalesforceConfig
 
-        clm = SalesforceCLM.from_proof(SalesforceClient(SalesforceConfig.from_env()))
-        clm.check_org()  # the org must say it is a Developer Edition or a sandbox (M31 D6)
-        return clm
+        # from_proof asks the org what it is: a Developer Edition or a sandbox (M31 D6), and
+        # which one, so only a proof recorded in this org counts (M37).
+        return SalesforceCLM.from_proof(SalesforceClient(SalesforceConfig.from_env()))
     raise ValueError("GAWE_CLM must be 'mock' or 'salesforce'")
 
 
@@ -339,12 +390,14 @@ def readbacks(
     return adapters
 
 
-def preparers(clm: ContractSystem, directory: MockDirectory) -> dict[tuple[str, str], Preparer]:
-    contract = ContractRecordPreparer(clm)
+def preparers(
+    clm: ContractSystem, directory: MockDirectory, source: DocumentBinding | None = None
+) -> dict[tuple[str, str], Preparer]:
+    contract = ContractRecordPreparer(clm, source)
     return {
-        ASSESSMENT_3: AssessmentPreparer(clm),
-        ASSESSMENT_4: ContractSnapshotPreparer(clm, assessment=True),
-        SIGNATURE: ContractSnapshotPreparer(clm, assessment=False),
+        ASSESSMENT_3: AssessmentPreparer(clm, source),
+        ASSESSMENT_4: ContractSnapshotPreparer(clm, assessment=True, source=source),
+        SIGNATURE: ContractSnapshotPreparer(clm, assessment=False, source=source),
         ("crm.restore_assessment", "1.0.0"): RestorePreparer(),
         ("crm.restore_assessment", "2.0.0"): RestorePreparer(),
         ("crm.write_assessment", "2.0.0"): contract,  # retired; registered with its schema

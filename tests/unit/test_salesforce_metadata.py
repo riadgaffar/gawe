@@ -133,18 +133,41 @@ def test_the_smoke_check_reads_and_writes_nothing(monkeypatch: pytest.MonkeyPatc
         {
             "C-1001": {"contract_id": "C-1001", "deal_value": 45000},
             "C-1002": {"contract_id": "C-1002", "deal_value": 250000},
+            "C-1003": {"contract_id": "C-1003", "deal_value": 9000},
+            "C-1004": {"contract_id": "C-1004", "deal_value": 12000},
         }
     )
     monkeypatch.setattr(cli.SalesforceConfig, "from_env", staticmethod(fake_config))
     monkeypatch.setattr(
         cli, "SalesforceClient", lambda config: SalesforceClient(config, transport=fake.transport())
     )
+    for contract_id in cli.SAMPLE_CONTRACTS:
+        fake.name(contract_id, fake.attach(contract_id, b"text", "TEXT"))
     out = io.StringIO()
     assert cli.main(["check"], out) == 0
     text = out.getvalue()
-    assert "C-1001: deal value 45000, revision 1" in text and "2 contracts" in text
+    assert "deal value 45000" in text and "4 contracts" in text
+    assert "C-1004's file: 069" in text and "TEXT, 4 bytes" in text
+    assert "recorded proof: doesn't apply to this org" in text
     assert all(method == "GET" or path.endswith("/token") for method, path in fake.requests)
-    assert fake.operations == {}
+    assert fake.operations == {} and fake.downloads == []
+
+
+def test_the_smoke_check_fails_when_a_sample_contract_has_no_named_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeSalesforce({c: {"contract_id": c, "deal_value": 1000} for c in cli.SAMPLE_CONTRACTS})
+    for contract_id in ("C-1001", "C-1002", "C-1003"):
+        fake.name(contract_id, fake.attach(contract_id, b"text", "TEXT"))
+    fake.attach("C-1004", b"text", "TEXT")  # attached, not named
+    monkeypatch.setattr(cli.SalesforceConfig, "from_env", staticmethod(fake_config))
+    monkeypatch.setattr(
+        cli, "SalesforceClient", lambda config: SalesforceClient(config, transport=fake.transport())
+    )
+    out = io.StringIO()
+    assert cli.main(["check"], out) == 1
+    assert "C-1004's file: refused (document_not_named)" in out.getvalue()
+    assert "not ready: 1 sample contract(s)" in out.getvalue()
 
 
 def test_the_smoke_check_says_when_the_org_isnt_ready(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -180,11 +203,120 @@ def test_the_integration_permission_set_has_no_license_field() -> None:
     )
 
 
-def test_the_org_endpoint_reports_two_fields_where_the_connector_asks() -> None:
+def test_the_org_endpoint_reports_three_fields_where_the_connector_asks() -> None:
     from gawe.connectors.salesforce.connector import ORG_ENDPOINT
 
     source = (ROOT / "classes" / "GaweOrgEndpoint.cls").read_text()
     assert f"@RestResource(urlMapping='/{ORG_ENDPOINT}')" in source and "@HttpGet" in source
     assert "'organization_type' => org.OrganizationType" in source
     assert "'is_sandbox' => org.IsSandbox" in source
+    assert "'organization_id' => org.Id" in source  # M37: binds a proof to this org
+    tests = (ROOT / "classes" / "GaweOrgEndpointTest.cls").read_text()
+    assert "UserInfo.getOrganizationId(), reply.get('organization_id')" in tests
     assert (ROOT / "classes" / "GaweOrgEndpointTest.cls").exists()
+
+
+# --- M37: the contract's files ------------------------------------------------------------------
+
+
+def test_the_named_file_field_is_shipped_readable_and_admin_editable() -> None:
+    from gawe.connectors.salesforce.documents import DOCUMENT_FIELD
+
+    shipped = field("Contract", DOCUMENT_FIELD)
+    assert flag(shipped, "type") == "Text" and flag(shipped, "length") == "18"
+    for name, editable in (("Gawe_Integration", "false"), ("Gawe_Admin", "true")):
+        root = ET.parse(ROOT / "permissionsets" / f"{name}.permissionset-meta.xml").getroot()
+        (perm,) = [
+            p
+            for p in root.findall("m:fieldPermissions", NS)
+            if flag(p, "field") == f"Contract.{DOCUMENT_FIELD}"
+        ]
+        assert (flag(perm, "readable"), flag(perm, "editable")) == ("true", editable)
+
+
+@pytest.mark.parametrize(
+    "trigger,header,call",
+    [
+        (
+            "GaweContentVersionRevision",
+            "on ContentVersion (after insert)",
+            "GaweDocumentRevisions.contractsLinkedTo(documents)",
+        ),
+        (
+            "GaweContentDocumentLinkRevision",
+            "on ContentDocumentLink (after insert, after delete)",
+            "Trigger.isDelete ? Trigger.old : Trigger.new",
+        ),
+        (
+            "GaweContentDocumentRevision",
+            "on ContentDocument (before delete)",
+            "GaweDocumentRevisions.contractsLinkedTo(Trigger.oldMap.keySet())",
+        ),
+    ],
+)
+def test_every_file_change_moves_the_revision_of_the_contracts_it_touches(
+    trigger: str, header: str, call: str
+) -> None:
+    source = (ROOT / "triggers" / f"{trigger}.trigger").read_text()
+    assert header in source and call in source and "GaweDocumentRevisions.bump(" in source
+    meta = ET.parse(ROOT / "triggers" / f"{trigger}.trigger-meta.xml").getroot()
+    assert flag(meta, "status") == "Active"
+
+
+def test_the_revision_moves_through_the_contract_trigger_without_sharing() -> None:
+    source = (ROOT / "classes" / "GaweDocumentRevisions.cls").read_text()
+    assert "public without sharing class GaweDocumentRevisions" in source
+    assert "touched.add(new Contract(Id = contractId));" in source and "update touched;" in source
+    assert "Gawe_Revision__c" not in source.split("*/", 1)[1]  # only GaweContractRevision sets it
+    # The test switch only makes the update fail, before it's sent; nothing else reads it.
+    assert source.count("failForTest") == 2 and "@TestVisible" in source
+    tests = (ROOT / "classes" / "GaweDocumentRevisionsTest.cls").read_text()
+    for name in (
+        "attachingAFileMovesTheRevision",
+        "aNewVersionMovesEveryLinkedContract",
+        "linkingAndUnlinkingMoveTheRevision",
+        "deletingAFileMovesTheRevision",
+        "namingTheFileMovesTheRevision",
+        "filesOnOtherRecordsAreIgnored",
+        "bulkChangesMoveEveryContractOnce",
+        "bulkAttachMovesEveryContract",
+        "aFailedRevisionUpdateRollsBackTheNewVersion",
+        "aFailedRevisionUpdateRollsBackTheLink",
+        "aFailedRevisionUpdateRollsBackTheDelete",
+    ):
+        assert f"static void {name}()" in tests, name
+
+
+def test_the_files_seed_attaches_every_sample_and_names_it() -> None:
+    from gawe.connectors.mock_clm import sample_documents
+    from gawe.connectors.salesforce.seed import FILES_SCRIPT
+
+    script = FILES_SCRIPT.read_text()
+    for contract_id in sample_documents(SEED_FILE.parent):
+        assert f"files.put('{contract_id}', " in script
+    assert "Gawe_Document_Id__c = doc" in script and "FirstPublishLocationId = c.Id" in script
+    assert all(not line.startswith("'") for line in script.splitlines())  # no broken literals
+
+
+def test_the_fake_moves_revisions_as_the_triggers_do() -> None:
+    fake = FakeSalesforce(
+        {
+            "C-1001": {"contract_id": "C-1001"},
+            "C-1002": {"contract_id": "C-1002"},
+        }
+    )
+
+    def revisions() -> tuple[int, int]:
+        return (fake.contracts["C-1001"][REVISION], fake.contracts["C-1002"][REVISION])
+
+    doc = fake.attach("C-1001", b"x")
+    assert revisions() == (2, 1)
+    fake.link("C-1002", doc)
+    assert revisions() == (2, 2)
+    fake.new_version(doc, b"y")
+    assert revisions() == (3, 3)
+    fake.unlink("C-1002", doc)
+    fake.name("C-1001", doc)
+    assert revisions() == (4, 4)
+    fake.delete(doc)
+    assert revisions() == (5, 4)

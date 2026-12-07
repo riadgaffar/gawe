@@ -16,6 +16,7 @@ from gawe.connectors.base import Ledger
 from gawe.connectors.mock_tickets import MockTickets
 from gawe.core.preparation import PreparationError
 from gawe.core.runs import RunRecord
+from gawe.core.sources import Document
 from gawe.llm.fake import FakeProvider
 
 AGENT = Identity("t1", "ivy", frozenset({"it_agent"}))
@@ -137,10 +138,10 @@ def test_an_unreadable_ticket_at_grant_time_fails_closed(
 ) -> None:
     d = Desk(tmp_path, [findings(DANA), grant_plan(DANA)])
     d.tickets.create("t1", "T-1", submitted_by=DANA, channel="portal", body="ticket")
-    body = d.tickets.get("t1", "T-1").body
+    document = d.tickets.fetch("t1", "T-1")
 
-    def fetch_only(tenant_id: str, ticket_id: str) -> str:  # the start-time fetch still works
-        return body
+    def fetch_only(tenant_id: str, ticket_id: str) -> Document:  # the start-time fetch works
+        return document
 
     def broken(*args: Any) -> Any:
         raise OSError("ticket database unavailable")

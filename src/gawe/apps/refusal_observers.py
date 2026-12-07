@@ -9,7 +9,7 @@ from gawe.connectors.contracts import ContractSystem
 from gawe.connectors.mock_billing import MockBilling
 from gawe.connectors.mock_iam import MockIAM
 from gawe.core.models import ToolManifest
-from gawe.core.refusals import RefusalObserver
+from gawe.core.refusals import DocumentRead, RefusalObserver
 from gawe.core.runs import RunRecord
 
 
@@ -25,7 +25,7 @@ def _read(
 
 
 def contracts(
-    clm: ContractSystem, manifests: Sequence[ToolManifest]
+    clm: ContractSystem, manifests: Sequence[ToolManifest], document: DocumentRead | None = None
 ) -> dict[tuple[str, str], RefusalObserver]:
     clm.contracts.observation_spec = CONTRACT_FIELDS
     observer = RefusalObserver(
@@ -33,6 +33,7 @@ def contracts(
         lambda args: (args["contract_id"],),
         lambda subject, run: _read(clm.current_contract, subject),
         revisions=lambda args: {args["contract_id"]: args["record"]["contract_version"]},
+        document=document,
     )
     return {(m.name, m.version): observer for m in manifests if m.record_binding == "clm.contract"}
 

@@ -2,7 +2,7 @@
 
 /** A sample from `public/samples/index.json`. One with a `ticket` is read from the mock ticket
  * system by id, not uploaded. */
-export type Sample = { file: string; profile: string; objective: string; title: string; ticket?: string };
+export type Sample = { file: string; profile: string; objective: string; title: string; ticket?: string; source_id?: string };
 
 /** The samples a run can be started with here: those whose profile the API serves
  * (`GET /v1/profiles`). `null` means the API didn't say, so every sample is offered. */

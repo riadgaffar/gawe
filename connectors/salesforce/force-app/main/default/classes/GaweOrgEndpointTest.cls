@@ -1,4 +1,4 @@
-/** GAWE (M31): the org endpoint says what the org is, and nothing else. */
+/** GAWE (M31, M37): the org endpoint says what the org is and which one, and nothing else. */
 @IsTest
 private class GaweOrgEndpointTest {
     @IsTest
@@ -12,6 +12,8 @@ private class GaweOrgEndpointTest {
         Organization org = [SELECT OrganizationType, IsSandbox FROM Organization LIMIT 1];
         System.assertEquals(org.OrganizationType, reply.get('organization_type'));
         System.assertEquals(org.IsSandbox, reply.get('is_sandbox'));
-        System.assertEquals(new Set<String>{ 'organization_type', 'is_sandbox' }, reply.keySet());
+        System.assertEquals(UserInfo.getOrganizationId(), reply.get('organization_id'));
+        System.assertEquals(
+            new Set<String>{ 'organization_type', 'is_sandbox', 'organization_id' }, reply.keySet());
     }
 }

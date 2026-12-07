@@ -1,4 +1,8 @@
-"""M31 S5: contract review on a real Salesforce org, end to end (`make test-live`).
+"""M31 S5, M37 S6: contract review on a real Salesforce org, end to end (`make test-live`).
+
+Each run starts from a contract id and reads that contract's own seeded file from Salesforce
+(M37): the reference on the run must be the named file's current version, with the sample's
+hash. So these need the files seeded and the `document_bound` proof recorded first (S6).
 
 The engine as it runs: contract review with `SalesforceCLM.from_proof` (what the probes proved),
 the scripted demo model, policy, approvals, read-back and undo. Only the contract system is real.
@@ -7,6 +11,7 @@ A person editing a contract in Salesforce's UI is tried by hand (docs/m31-plan.m
 "someone else changed it" is a write through the endpoint, which moves the revision the same way.
 """
 
+import hashlib
 import os
 import tempfile
 from collections.abc import Iterator
@@ -21,7 +26,7 @@ from gawe.api.wiring import assemble, memory_stores
 from gawe.apps import contract_review as cr
 from gawe.connectors.salesforce import SalesforceClient, SalesforceCLM, SalesforceConfig
 from gawe.demo.model import DemoModel
-from gawe.demo.scenes import BY_ID
+from gawe.demo.scenes import BY_ID, SAMPLES
 from tests.helpers import signer
 
 pytestmark = pytest.mark.skipif(
@@ -59,17 +64,29 @@ def svc(clm: SalesforceCLM) -> Any:
 
 
 def start(svc: Any, scene_id: str) -> Any:
+    """A scene's run, started from its contract id; the file is read from Salesforce."""
     scene = BY_ID[scene_id]
+    contract_id = scene.document.split("_", 1)[0]
     run = svc.start_run(
-        ALICE, objective=scene.objective, profile="contract_review", document=scene.text()
+        ALICE, objective=scene.objective, profile="contract_review", source_id=contract_id
     )
-    return svc.get_run(ALICE, run.run_id)
+    view = svc.get_run(ALICE, run.run_id)
+    read = view.source_version
+    assert read is not None and read.system == "salesforce"
+    assert read.sha256 == hashlib.sha256((SAMPLES / scene.document).read_bytes()).hexdigest()
+    return view
 
 
 def approve(svc: Any, run_id: str) -> Any:
     (item,) = [i for i in svc.inbox(BOB) if i.run_id == run_id]
     svc.decide(BOB, item.approval_id, decision="approved", action_hash=item.action_hash)
     return svc.get_run(ALICE, run_id)
+
+
+def test_each_sample_contract_names_the_file_gawe_reads(clm: SalesforceCLM) -> None:
+    for contract_id in ("C-1001", "C-1002", "C-1003", "C-1004"):
+        chosen = clm.documents.choose(contract_id)  # ids only; raises if unnamed or unreadable
+        assert chosen.document_id and chosen.version_id
 
 
 def test_the_proof_makes_the_rating_automatic_and_the_signature_by_hand(clm: SalesforceCLM) -> None:

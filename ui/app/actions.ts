@@ -2,6 +2,7 @@
 // Every mutation goes through here. The UI relays what the user chose; the API decides.
 import { revalidatePath } from "next/cache";
 import { fieldsFor, problemText, readForm } from "@/lib/settings-view";
+import { documentRefusal } from "@/lib/document-view";
 import { undoReason } from "@/lib/undo-view";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
@@ -117,13 +118,18 @@ export async function startRun(_prev: ActionState, form: FormData): Promise<Acti
   const sourceId = text(form, "source_id").trim();
   const doc = await documentFrom(form);
   if (typeof doc === "object") return doc;
-  if (sourceId && doc) return { error: "Give a ticket id or a document, not both." };
+  if (sourceId && doc) return { error: "Give a source record id or a document, not both." };
   let runId: string;
   try {
     runId = (
       await client.startRun({ objective, profile, document: doc, source_id: sourceId || undefined })
     ).run_id;
   } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 429) return { error: "Starting runs is busy. Try again in a few seconds." };
+      const message = documentRefusal(error.message);
+      if (message) return { error: message };
+    }
     return fail(error);
   }
   redirect(`/runs/${encodeURIComponent(runId)}`);

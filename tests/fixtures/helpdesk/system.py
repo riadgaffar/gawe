@@ -19,6 +19,7 @@ the text came from. `markers` maps each marker to its source for the disclosure 
 Not a product: nothing in `src/` registers it, and `tests/` isn't packaged.
 """
 
+import hashlib
 import secrets
 import sqlite3
 from collections.abc import Iterable, Mapping
@@ -32,7 +33,7 @@ from gawe.connectors.base import ConnectorError, Ledger
 from gawe.connectors.credentials import Credential, authorize
 from gawe.connectors.mock_operations import MockDatabase, MockOperations, operations_table
 from gawe.core.guarantees import EVERY_WRITE
-from gawe.core.sources import SourceError
+from gawe.core.sources import Document, SourceError, text_document
 
 SWITCHES: frozenset[str] = frozenset(
     {
@@ -270,7 +271,7 @@ class AdversarialTickets:
 
     # -- the run's document (DocumentSource) ----------------------------------------------------
 
-    def fetch(self, tenant_id: str, source_id: str) -> str:
+    def fetch(self, tenant_id: str, source_id: str) -> Document:
         def read(conn: sqlite3.Connection) -> str | None:
             row = _ticket_row(conn, tenant_id, source_id)
             if row is None:
@@ -287,7 +288,9 @@ class AdversarialTickets:
             raise SourceError("source_unreadable") from exc
         if text is None:
             raise SourceError("source_not_found")
-        return text
+        # M37: the version is the text's hash, as for the mock tickets.
+        version = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+        return text_document("helpdesk", source_id, version, text)
 
     # -- operations -----------------------------------------------------------------------------
 

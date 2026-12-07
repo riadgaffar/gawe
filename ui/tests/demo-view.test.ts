@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DemoInfo } from "../lib/api-types.ts";
-import { demoEnabled, isLocalHost, modelLabel, personByKey, personFor, readSignIn } from "../lib/demo-view.ts";
+import { demoEnabled, isLocalHost, modelLabel, personByKey, personFor, readSignIn, sceneInput } from "../lib/demo-view.ts";
 
 export const INFO: DemoInfo = {
   model: "gawe-demo-scripted",
@@ -60,4 +60,14 @@ test("a sign-in file must map people to tokens", () => {
   for (const raw of ["{}", '{"people": null}', '{"people": {"a": 1}}', '{"people": {"a": "short"}}']) {
     assert.throws(() => readSignIn(raw), raw);
   }
+});
+
+test("a scene names its contract when the contract system is the source, else uploads (M37)", () => {
+  assert.deepEqual(sceneInput("C-1001_northwind_msa.md", { contract_review: "source" }), {
+    source_id: "C-1001",
+  });
+  assert.deepEqual(sceneInput("C-1001_northwind_msa.md", { contract_review: "upload" }), {
+    upload: "C-1001_northwind_msa.md",
+  });
+  assert.deepEqual(sceneInput("C-1001_northwind_msa.md", null), { upload: "C-1001_northwind_msa.md" });
 });

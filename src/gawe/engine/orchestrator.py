@@ -47,6 +47,7 @@ from gawe.core.records import ExecutionStore, Handoff, StaleStateError, StepReco
 from gawe.core.refs import RefResolutionError, resolve_args
 from gawe.core.registry import RegistryError, ToolRegistry
 from gawe.core.runs import ModelMode, RunRecord, RunStore, StaleRunError
+from gawe.core.sources import DocumentRef
 from gawe.core.statemachine import RUN_TERMINAL, STEP_TERMINAL, RunStatus, StepStatus
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.undo import legacy_restore_version
@@ -123,9 +124,13 @@ class Orchestrator:
         history: History | None = None,
         settings_version: Callable[[str], int | None] | None = None,
         trusted_plans: Mapping[str, Callable[[RunRecord], Plan]] | None = None,
+        source_arguments: Mapping[str, str] | None = None,
+        source_mismatch_code: str = "wrong_source",
     ) -> None:
         # M30: profiles whose one plan the server writes (a settings change), never a model.
         self._trusted_plans = dict(trusted_plans or {})
+        self._source_arguments = dict(source_arguments or {})
+        self._source_mismatch_code = source_mismatch_code
         # M30: the tenant's active settings version, recorded on each new run.
         self._settings_version = settings_version
         self._history = history
@@ -162,6 +167,7 @@ class Orchestrator:
         document: str | None = None,
         run_id: str | None = None,
         source_id: str | None = None,
+        document_ref: DocumentRef | None = None,
         model_mode: ModelMode | None = None,
     ) -> RunRecord:
         """`source_id` names the record the document was fetched from; the caller (the API
@@ -170,6 +176,8 @@ class Orchestrator:
         any other provider."""
         if document is not None and self._reader is None:
             raise ValueError("a document was provided but no Reader is configured")
+        if document_ref is not None and source_id is None:
+            raise ValueError("a document reference needs the source it came from")
         run = RunRecord(
             run_id=run_id or str(uuid4()),
             tenant_id=tenant_id,
@@ -179,6 +187,7 @@ class Orchestrator:
             profile=profile,
             document=document,
             source_id=source_id,
+            document_ref=document_ref,
             model_mode=model_mode,
             settings_version=(
                 self._settings_version(tenant_id) if self._settings_version is not None else None
@@ -196,6 +205,8 @@ class Orchestrator:
                 "objective_sha256": sha256_hex(objective.encode("utf-8")),
                 # Only runs with a source carry the key, so earlier payloads keep their shape.
                 **({"source_id": source_id} if source_id is not None else {}),
+                # M37: which document version the run read (ids, hash, marks; never text).
+                **({"document_ref": document_ref.model_dump()} if document_ref is not None else {}),
                 # M29: only scripted demo runs carry it, so every other payload keeps its shape.
                 **({"model_mode": model_mode} if model_mode is not None else {}),
                 # M30: the settings version every decision in the run reads.
@@ -572,6 +583,14 @@ class Orchestrator:
             resolved = resolve_args(step.args_template, outputs)
         except RefResolutionError:
             self._fail_step(run.run_id, step.step_id, "ref_unresolved")
+            return
+        argument = self._source_arguments.get(step.tool)
+        if (
+            run.source_id is not None
+            and argument is not None
+            and resolved.get(argument) != run.source_id
+        ):
+            self._fail_step(run.run_id, step.step_id, self._source_mismatch_code)
             return
         manifest = self._registry.get(step.tool, step.tool_version)
         metadata = dict(step.preparation)

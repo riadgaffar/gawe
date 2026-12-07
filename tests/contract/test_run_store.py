@@ -69,6 +69,36 @@ def test_add_and_get_round_trip(store: RunStore) -> None:
     assert got.status is RunStatus.CREATED and got.plan is None and got.plan_version == 0
 
 
+def test_a_runs_document_reference_round_trips_and_survives_updates(store: RunStore) -> None:
+    from gawe.core.sources import DocumentRef
+
+    ref = DocumentRef(
+        system="salesforce",
+        document_id="069000000000001",
+        version_id="068000000000001",
+        sha256="ab" * 32,
+        byte_size=48_211,
+        file_type="pdf",
+        pages=4,
+        hidden_chars=12,
+        hidden_exact=False,
+        tracked_changes=True,
+    )
+    run = make_run(document="contract text", source_id="C-1004", document_ref=ref)
+    store.add(run)
+    assert store.get(run.run_id).document_ref == ref
+    store.transition(run.run_id, expected=RunStatus.CREATED, to=RunStatus.PLANNING)
+    store.update(run.run_id, document=None)
+    assert store.get(run.run_id).document_ref == ref
+    assert store.get(make_run_added(store).run_id).document_ref is None
+
+
+def make_run_added(store: RunStore) -> RunRecord:
+    run = make_run()
+    store.add(run)
+    return run
+
+
 def test_a_runs_source_id_round_trips_and_survives_updates(store: RunStore) -> None:
     run = make_run(profile="it_access", document="ticket body", source_id="AR-2041")
     store.add(run)

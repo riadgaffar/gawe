@@ -1,4 +1,4 @@
-.PHONY: install lint type test check env up down migrate test-schema test-integration test-live oidc-dev test-oidc-live env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
+.PHONY: install lint type test check env up down migrate test-schema test-integration test-live live-files oidc-dev test-oidc-live env-fill seed dev-tokens api sweep smoke demo demo-reset anchor-backfill bench-data bench-estimate bench
 
 install:
 	pip install -e ".[dev]"
@@ -117,6 +117,9 @@ app-role:  ## create the limited DB role the API runs as (after `make up migrate
 # Writes ratings to C-1004 only, and puts its rating back. Never part of `make check`.
 test-live:
 	@set -a; . ./.env; set +a; GAWE_LIVE=1 pytest tests/live -v -p no:cacheprovider --no-cov
+
+live-files:  ## M37 S6, the owner's: ARGS="--target-org <alias> [--scan F] [--ocr-scan F] [--word F]"
+	@set -a; . ./.env; set +a; python scripts/sf_live_files.py $(ARGS)
 
 oidc-dev:  ## M32: local Keycloak, provider file, invites and services; prints the .env lines
 	@set -a; . ./.env; set +a; python scripts/oidc_dev.py $(ARGS)

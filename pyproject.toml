@@ -11,6 +11,9 @@ dependencies = [
     "jsonschema>=4.22",
     "pyyaml>=6.0",
     "idna>=3.20,<4",
+    # M37: contract files. PDF text and image placement; Word's XML without entities.
+    "pypdf>=7.2,<8",
+    "defusedxml>=0.7.1,<0.8",
 ]
 
 [project.optional-dependencies]
@@ -48,6 +51,7 @@ dev = [
     "mypy>=1.10",
     "types-jsonschema",
     "types-PyYAML",
+    "types-defusedxml",
 ]
 
 [build-system]

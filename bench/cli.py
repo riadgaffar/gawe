@@ -79,6 +79,7 @@ from typing import TextIO
 from bench.approvals import Scan, ScanHit, write_approvals
 from bench.budget import Price, UnknownModelError, parse_usd, price_for
 from bench.compare import write_compare
+from bench.connector_probes import live_prober
 from bench.connector_probes import run_suite as run_probes
 from bench.cuad.fetch import FetchError, fetch
 from bench.cuad.labels import CuadFormatError, load_corpus
@@ -155,6 +156,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     probes.add_argument("system", choices=["salesforce"])
     probes.add_argument("--record", action="store_true", help="write the result to proved.json")
+    probes.add_argument(
+        "--target-org",
+        help="the owner's sf org alias, for document_bound's file changes (M37 S6); "
+        "without it that probe isn't tested",
+    )
 
     commands.add_parser(
         "record-changes", help="test saved record-change explanations (free, no model)"
@@ -327,6 +333,7 @@ def main(
             git=deps.git(),
             out=out,
             record=args.record,
+            prober_factory=lambda: live_prober(args.target_org),
         )
         return EXIT_OK if ok else EXIT_STOPPED
     if args.command == "replay":

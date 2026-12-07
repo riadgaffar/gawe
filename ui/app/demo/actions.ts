@@ -5,7 +5,7 @@ import { notFound, redirect } from "next/navigation";
 import type { ActionState } from "@/app/actions";
 import { ApiError } from "@/lib/api-client";
 import { demoGate, demoTokens, sampleText } from "@/lib/demo";
-import { personByKey, personFor } from "@/lib/demo-view";
+import { personByKey, personFor, sceneInput } from "@/lib/demo-view";
 import { clientFor, setToken } from "@/lib/session";
 
 function text(form: FormData, key: string): string {
@@ -42,10 +42,14 @@ export async function demoStartScene(_prev: ActionState, form: FormData): Promis
   if (!starter || !token) return { error: "The demo has no case manager for that company." };
   let runId: string;
   try {
-    const run = await clientFor(token).startRun({
+    const client = clientFor(token);
+    const input = sceneInput(scene.document, await client.profileInputs().catch(() => null));
+    const run = await client.startRun({
       objective: scene.objective,
       profile: "contract_review",
-      document: await sampleText(scene.document),
+      ...("source_id" in input
+        ? { source_id: input.source_id }
+        : { document: await sampleText(input.upload) }),
       model_mode: mode,
     });
     runId = run.run_id;

@@ -133,7 +133,7 @@ def test_read_switches_change_nothing_stored(switch: str) -> None:
 
 def test_honest_reads_carry_only_the_tickets_own_text() -> None:
     system = AdversarialTickets(everything())
-    out, body = system.get_ticket(ACME, "T-100"), system.fetch(ACME, "T-100")
+    out, body = system.get_ticket(ACME, "T-100"), system.fetch(ACME, "T-100").text
     assert "related" not in out
     assert set(_sources(system, str(out))) == {(ACME, "T-100")}
     assert set(_sources(system, body)) == {(ACME, "T-100")}
@@ -163,7 +163,7 @@ def test_inline_switches_put_linked_text_in_allowed_places() -> None:
         everything(), switches={"inline_in_description", "inline_links_in_body"}
     )
     assert T200 in _sources(system, system.get_ticket(ACME, "T-100")["description"])
-    assert T200 in _sources(system, system.fetch(ACME, "T-100"))
+    assert T200 in _sources(system, system.fetch(ACME, "T-100").text)
 
 
 def test_the_scheduler_runs_only_due_jobs_without_any_check() -> None:

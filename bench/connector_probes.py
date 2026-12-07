@@ -1,4 +1,4 @@
-"""`python -m bench connector-probes salesforce [--record]` (M31 S4, D7).
+"""`python -m bench connector-probes salesforce [--record] [--target-org ALIAS]` (M31 S4, D7).
 
 Runs the guarantee probes against the org in `GAWE_SF_*`, after the never-production checks, on
 C-1004 only, and writes manifest, trials and a Markdown report to
@@ -16,17 +16,28 @@ from typing import Any, TextIO
 from bench.results import ResultsWriter
 from gawe.connectors.salesforce.client import SalesforceClient
 from gawe.connectors.salesforce.config import SalesforceConfig, SalesforceConfigError
-from gawe.connectors.salesforce.connector import PROOF_FILE, SalesforceCLM, proved_guarantees
+from gawe.connectors.salesforce.connector import (
+    PROBE_VERSION,
+    PROOF_FILE,
+    SalesforceCLM,
+    proved_guarantees,
+)
 from gawe.connectors.salesforce.faults import FaultTransport
 from gawe.connectors.salesforce.probes import COMPARISON, CONTRACT, Prober
+from gawe.connectors.salesforce.sf_cli import SfCliFiles
 
 KIND = "connector_probe"
 
 
-def live_prober() -> Prober:
+def live_prober(target_org: str | None = None) -> Prober:
+    """GAWE's credential for reads and guarded writes; with `target_org`, the owner's `sf`
+    session for document_bound's file changes (the probe checks it's the same org first)."""
     faults = FaultTransport()
+    files = SfCliFiles(target_org) if target_org else None
     return Prober(
-        SalesforceCLM(SalesforceClient(SalesforceConfig.from_env(), transport=faults)), faults
+        SalesforceCLM(SalesforceClient(SalesforceConfig.from_env(), transport=faults)),
+        faults,
+        files=files,
     )
 
 
@@ -89,17 +100,30 @@ def run_suite(
     for r in records:
         writer.append(KIND, r)
         print(f"{r['result']:10} {r['guarantee']}", file=out)
+        for left in r.get("cleanup_needed", []):
+            print(f"           left: {left}", file=out)
+    if any(r.get("cleanup_needed") for r in records):
+        print(
+            "clean up before going on: python -m gawe.connectors.salesforce cleanup-files "
+            "--target-org <alias>",
+            file=out,
+        )
     guarantees = {r["guarantee"]: r["result"] for r in records if r is not COMPARISON}
     proof = {
         "run": f"{stamp}-connector-probes",
         "git_commit": commit,
         "system": "salesforce",
         "org_check": org,
+        # Which org, as a hash of its id (never its address), and which probes (M37).
+        "org": prober.clm.org,
+        "probe_version": PROBE_VERSION,
         "contract": CONTRACT,
         "guarantees": guarantees,
         "comparison": {COMPARISON["guarantee"]: COMPARISON["result"]},
     }
-    declared = {f"{t}@{v}": sorted(gs) for (t, v), gs in proved_guarantees(proof).items()}
+    declared = {
+        f"{t}@{v}": sorted(gs) for (t, v), gs in proved_guarantees(proof, prober.clm.org).items()
+    }
     (writer.directory / "report.md").write_text(
         _report(stamp, org, records, declared), encoding="utf-8"
     )

@@ -73,6 +73,7 @@ def test_guard_refusal_states_are_bound_and_stable(
     assert target.state == state and target.observation.timing == "at_guard"
     assert first.action_hash == e.stores.steps.get(e.run_id, "write").action_hash
     assert first.code == "record_changed" and first.coverage == "complete"
+    assert first.document is None  # an uploaded document: no system file to compare (M37)
     assert "secret" not in first.model_dump_json()
     assert e.service.verification_evidence(ALICE, e.run_id)[0].record_evidence == first
     e.clm.replace_contract("C-1001", {"deal_value": 250000})

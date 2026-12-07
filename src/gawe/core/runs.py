@@ -16,6 +16,7 @@ from typing import Any, Literal, Protocol
 from pydantic import Field
 
 from gawe.core.models import FrozenModel, Plan, PolicyDecision
+from gawe.core.sources import DocumentRef
 from gawe.core.statemachine import RunStatus, check_run_transition
 
 ModelMode = Literal["honest", "fooled"]
@@ -66,6 +67,9 @@ class RunRecord(FrozenModel):
     # The record the document came from (an IT-access ticket), when the profile has a source.
     # Set once at creation; the server fetched the document from it.
     source_id: str | None = Field(default=None, pattern=SOURCE_ID_PATTERN)
+    # M37: which version of the source's document the run read (ids, hash, marks; no text).
+    # Set once at creation, with `source_id`.
+    document_ref: DocumentRef | None = None
     # M29: how the scripted demo model behaves for this run, when the API runs it. Set once at
     # creation; a run under a real model has none.
     model_mode: ModelMode | None = None

@@ -17,7 +17,7 @@ the question.
 import argparse
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TextIO
 
 from sqlalchemy import Engine
@@ -27,6 +27,14 @@ from gawe.admin import commands
 from gawe.db.session import database_url, make_engine
 
 _WRITES = {"invite", "link", "disable", "enable", "roles", "add-service", "prune"}
+
+
+def _since(value: str) -> datetime:
+    try:
+        result = datetime.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("since must be an ISO date/time") from None
+    return result if result.tzinfo is not None else result.replace(tzinfo=UTC)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -65,6 +73,13 @@ def _parser() -> argparse.ArgumentParser:
     prune = sub.add_parser("prune", help="delete old sign-in requests and ended sessions")
     prune.add_argument("--days", type=int, default=30)
     prune.add_argument("--yes", action="store_true")
+    coverage = sub.add_parser(
+        "coverage", help="document attempts and confirmed ratings over visible contracts"
+    )
+    coverage.add_argument(
+        "--tenant", help="tenant id or name; required when there is more than one tenant"
+    )
+    coverage.add_argument("--since", type=_since, help="ISO date/time; UTC when no offset is given")
     sub.add_parser("check", help="list rows that break the identity rules")
     return p
 
@@ -101,7 +116,11 @@ def run(
 
 def _dispatch(engine: Engine, args: argparse.Namespace, out: TextIO) -> int:
     c = args.command
-    if c == "invite":
+    if c == "coverage":
+        from gawe.admin.coverage import command
+
+        command(engine, args.tenant, args.since, out)
+    elif c == "invite":
         user = commands.invite(
             engine, args.tenant, args.email, roles=args.role, display_name=args.name
         )

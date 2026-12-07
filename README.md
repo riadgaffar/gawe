@@ -58,6 +58,8 @@ python -m bench record-changes  # 18 record-change evidence cases, no model call
 Contract review can use a Salesforce Developer Edition org or sandbox instead of the mock
 (`GAWE_CLM=salesforce`). GAWE refuses a production org, and rating writes run automatically only
 where probes against your org proved the guarantees they rely on; signatures are only prepared.
+Each review reads the contract's own file from Salesforce (PDF, Word or text; no scans), and the
+rating is refused if the file changes after the approval.
 Setup: [docs/salesforce.md](docs/salesforce.md).
 
 ## Sign in with your identity provider

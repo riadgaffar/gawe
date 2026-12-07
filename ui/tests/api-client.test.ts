@@ -151,3 +151,12 @@ test("sign-out sends the token it ends and accepts token mode's 404", async () =
     createAuthClient({ baseUrl: "http://a", fetchImpl: fake(500, "") }).signOut("t"),
   );
 });
+
+test("profile input metadata uses the authenticated, uncached API client", async () => {
+  const seen: { url?: string; init?: RequestInit } = {};
+  const client = createClient({ baseUrl: "http://api.test", token: "tok", fetchImpl: fake(200, { contract_review: "source" }, seen) });
+  assert.deepEqual(await client.profileInputs(), { contract_review: "source" });
+  assert.equal(seen.url, "http://api.test/v1/profile-inputs");
+  assert.equal(seen.init?.cache, "no-store");
+  assert.equal((seen.init?.headers as Record<string, string>).Authorization, "Bearer tok");
+});

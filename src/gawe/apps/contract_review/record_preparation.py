@@ -11,6 +11,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 
+from gawe.apps.contract_review.documents import DocumentBinding
 from gawe.apps.contract_review.tools import NO_RATING, PRIOR_SCHEMA
 from gawe.apps.record_binding import CONTRACT_FIELDS, capture, utc_now
 from gawe.connectors.base import ConnectorError
@@ -20,8 +21,9 @@ from gawe.core.runs import RunRecord
 
 
 class ContractRecordPreparer:
-    def __init__(self, clm: ContractSystem) -> None:
+    def __init__(self, clm: ContractSystem, source: DocumentBinding | None = None) -> None:
         self.clm = clm
+        self.source = source
 
     def __call__(
         self, args: Mapping[str, Any], *, reapproval: bool, run: RunRecord | None = None
@@ -34,6 +36,8 @@ class ContractRecordPreparer:
             raise PreparationError("record_version_unavailable") from exc
         if not isinstance(revision, str) or not revision:
             raise PreparationError("record_version_unavailable")
+        if self.source is not None:
+            self.source.check(run)
         return PreparedAction(args={**args, "record": {"contract_version": revision}}, metadata={})
 
 
@@ -44,8 +48,9 @@ class AssessmentPreparer:
     revision, so `prior` is exactly what the write replaces. A proposal can't supply either: the
     proposal schema has neither field, and preparation overwrites them."""
 
-    def __init__(self, clm: ContractSystem) -> None:
+    def __init__(self, clm: ContractSystem, source: DocumentBinding | None = None) -> None:
         self.clm = clm
+        self.source = source
 
     def __call__(
         self, args: Mapping[str, Any], *, reapproval: bool, run: RunRecord | None = None
@@ -58,6 +63,8 @@ class AssessmentPreparer:
             raise PreparationError("record_version_unavailable") from exc
         if not isinstance(revision, str) or not revision:
             raise PreparationError("record_version_unavailable")
+        if self.source is not None:
+            self.source.check(run)
         prior = {"risk_level": NO_RATING, "summary": ""} if current is None else current
         if not Draft202012Validator(PRIOR_SCHEMA).is_valid(prior):
             raise PreparationError("record_version_unavailable")
@@ -86,9 +93,15 @@ class ContractSnapshotPreparer:
     """M27: deal value, prior rating and revision come from one trusted record read."""
 
     def __init__(
-        self, clm: ContractSystem, *, assessment: bool, clock: Callable[[], datetime] = utc_now
+        self,
+        clm: ContractSystem,
+        *,
+        assessment: bool,
+        clock: Callable[[], datetime] = utc_now,
+        source: DocumentBinding | None = None,
     ) -> None:
         self.clm, self.assessment, self.clock = clm, assessment, clock
+        self.source = source
 
     def __call__(
         self, args: Mapping[str, Any], *, reapproval: bool, run: RunRecord | None = None
@@ -110,6 +123,8 @@ class ContractSnapshotPreparer:
             raise PreparationError(exc.code) from exc
         except Exception as exc:
             raise PreparationError("record_version_unavailable") from exc
+        if self.source is not None:
+            self.source.check(run)
         # The target still checks any proposed signature amount at the guarded write.
         return PreparedAction(
             args={

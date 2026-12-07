@@ -47,6 +47,10 @@ class ContractSystem(Protocol):
 
     def contract_version(self, contract_id: str) -> str: ...
 
+    def contract_ids(self) -> list[str]:
+        """The inventory visible to this connector; coverage never invents missing records."""
+        ...
+
     def deal_values(self) -> dict[str, float]: ...
 
     def set_assessment(

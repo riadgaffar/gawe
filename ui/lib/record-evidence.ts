@@ -1,5 +1,6 @@
 // Display only the API's validated, persisted projection; never read live target state.
-import type { CapturedField, RecordEvidenceView, RecordTargetView, StepView } from "./api-types.ts";
+import type { CapturedField, DocumentChangeView, RecordEvidenceView, RecordTargetView, StepView } from "./api-types.ts";
+import { documentRefusal } from "./document-view.ts";
 
 export type RecordCardModel = {
   title: string; notice: string; coverage: string;
@@ -9,8 +10,31 @@ export type RecordCardModel = {
     metadata: { label: string; value: string }[];
     rows: { field: string; before: string; observed: string; change: string }[];
   }[];
+  document: DocumentChangeModel | null;
   refused: boolean;
 };
+export type DocumentChangeModel = {
+  status: string; timing: string;
+  rows: { label: string; read: string; now: string }[];
+};
+
+/** M37: a file change moves the contract's revision too, so say whether the run's file moved. */
+export function documentChangeModel(change: DocumentChangeView | null | undefined): DocumentChangeModel | null {
+  if (!change) return null;
+  const status = change.state === "changed"
+    ? "The contract's file changed after this run read it. A file change moves the contract's revision, so the write was refused."
+    : change.state === "unchanged"
+      ? "The contract still points at the file this run read. The file didn't cause this refusal."
+      : `The contract's current file couldn't be read after the refusal. ${documentRefusal(change.reason ?? "") ?? "Its current file is unknown."}`;
+  return {
+    status,
+    timing: `Read after refusal at ${change.observed_at}.`,
+    rows: [
+      { label: "Document id", read: change.run_document_id, now: change.current_document_id ?? "Unavailable" },
+      { label: "Version id", read: change.run_version_id, now: change.current_version_id ?? "Unavailable" },
+    ],
+  };
+}
 const REFUSED = "This action was refused. It will not be retried or sent for another approval. Start a fresh run to reassess the action.";
 
 export function isRevisionRefusal(code: string | null | undefined): boolean {
@@ -52,6 +76,7 @@ export function recordCardModel(view: RecordEvidenceView | null | undefined, act
       : valid.coverage === "complete" ? "Every target has an observation; individual records may still be missing or unreadable."
       : "Refusal observations are unavailable.",
     refused: isRefused,
+    document: isRefused ? documentChangeModel(valid?.document) : null,
     records: (valid?.records ?? []).map(record => {
       const before = record.snapshot, observed = record.observation;
       const paths = [...new Set([...(before?.fields ?? []).map(f => f.path), ...(observed?.fields ?? []).map(f => f.path)])];
