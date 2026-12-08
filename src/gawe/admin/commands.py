@@ -1,7 +1,11 @@
 """What the operator commands do, separate from argument parsing so tests can call them.
 
-Each runs in one transaction with the owner's database login. Until M33, the operator sends
-every invite and every role change: inviting someone with a role is a role change.
+Each runs in one transaction with the owner's database login. Since M33, the commands that
+change a person (invite, roles, disable, enable) take the tenant lock first, as the API does,
+record what they changed in `people_changes` as applied by the operator, and refuse to leave the
+tenant without a governing pair (an active admin and a different active security_admin) unless
+told to: `allow_no_governing_pair`, for a tenant's first setup and for recovery. They stay
+ungoverned otherwise: they are the way out when the API can't be used.
 """
 
 from collections.abc import Iterable, Sequence
@@ -9,10 +13,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, bindparam, text
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.types import Text
 
 from gawe.auth.names import check_name
 from gawe.auth.sessions import revoke_user_sessions, utc_now
+from gawe.db.people_changes_store import governing_pair, lock_tenant
 
 
 class AdminError(Exception):
@@ -32,6 +39,60 @@ class Person:
     user_id: str
     email: str
     status: str
+    revision: int = 0
+
+
+NO_PAIR = (
+    "this would leave the tenant without a governing pair (an active admin and a different "
+    "active security_admin), so nobody could approve people changes through the API; for a "
+    "tenant's first setup or for recovery, run it again with --allow-no-governing-pair"
+)
+
+_RECORD = text(
+    "INSERT INTO people_changes (id, tenant_id, subject, email, kind, display_name, roles_added, "
+    "roles_removed, base_revision, source, state, settled_at) VALUES (gen_random_uuid(), "
+    "CAST(:t AS uuid), CAST(:u AS uuid), :email, :kind, :name, :added, :removed, "
+    "CAST(:base AS bigint), 'operator', 'applied', now())"
+).bindparams(bindparam("added", type_=ARRAY(Text)), bindparam("removed", type_=ARRAY(Text)))
+
+
+def _record(
+    conn: Connection,
+    tenant_id: str,
+    kind: str,
+    user_id: str,
+    *,
+    base: int | None,
+    email: str | None = None,
+    name: str | None = None,
+    added: Sequence[str] = (),
+    removed: Sequence[str] = (),
+) -> None:
+    """Records an operator's change as applied, with no run (M33 D7)."""
+    conn.execute(
+        _RECORD,
+        {
+            "t": tenant_id,
+            "u": user_id,
+            "email": email,
+            "kind": kind,
+            "name": name,
+            "added": sorted(set(added)),
+            "removed": sorted(set(removed)),
+            "base": base,
+        },
+    )
+
+
+def _keep_pair(conn: Connection, tenant_id: str, allow: bool) -> None:
+    if not allow and not governing_pair(conn, tenant_id):
+        raise AdminError(NO_PAIR)
+
+
+def _lock(conn: Connection, tenant: str) -> str:
+    tenant_id = resolve_tenant(conn, tenant)
+    lock_tenant(conn, tenant_id)
+    return tenant_id
 
 
 def resolve_tenant(conn: Connection, tenant: str) -> str:
@@ -48,7 +109,8 @@ def _person(conn: Connection, tenant_id: str, email: str, *, lock: bool = False)
     row = (
         conn.execute(
             text(
-                "SELECT CAST(id AS text) AS user_id, email, status FROM users "
+                "SELECT CAST(id AS text) AS user_id, email, status, auth_revision AS revision "
+                "FROM users "
                 "WHERE tenant_id = CAST(:t AS uuid) AND lower(email) = lower(:e) "
                 f"AND kind = 'person'{' FOR UPDATE' if lock else ''}"
             ),
@@ -103,10 +165,13 @@ def _check_role_names(names: Iterable[str]) -> None:
 
 def set_roles(
     conn: Connection, tenant_id: str, user_id: str, add: Sequence[str], remove: Sequence[str]
-) -> None:
+) -> tuple[list[str], list[str]]:
+    """Adds and removes roles; returns the ones actually added and removed."""
     _check_role_names([*add, *remove])
-    for name in add:
-        conn.execute(
+    added: list[str] = []
+    removed: list[str] = []
+    for name in dict.fromkeys(add):
+        done = conn.execute(
             text(
                 "INSERT INTO user_roles (tenant_id, user_id, role_id) "
                 "VALUES (CAST(:t AS uuid), CAST(:u AS uuid), CAST(:r AS uuid)) "
@@ -114,8 +179,10 @@ def set_roles(
             ),
             {"t": tenant_id, "u": user_id, "r": _role_id(conn, tenant_id, name)},
         )
-    for name in remove:
-        conn.execute(
+        if done.rowcount:
+            added.append(name)
+    for name in dict.fromkeys(remove):
+        done = conn.execute(
             text(
                 "DELETE FROM user_roles ur USING roles r "
                 "WHERE ur.tenant_id = CAST(:t AS uuid) AND ur.user_id = CAST(:u AS uuid) "
@@ -123,6 +190,9 @@ def set_roles(
             ),
             {"t": tenant_id, "u": user_id, "n": name},
         )
+        if done.rowcount:
+            removed.append(name)
+    return added, removed
 
 
 def roles_of(conn: Connection, tenant_id: str, user_id: str) -> list[str]:
@@ -147,6 +217,7 @@ def invite(
     *,
     roles: Sequence[str] = (),
     display_name: str | None = None,
+    allow_no_governing_pair: bool = False,
 ) -> str:
     """Invites a person by email, or re-invites an unlinked one. Returns their user id."""
     if "@" not in email or email != email.strip():
@@ -154,7 +225,7 @@ def invite(
     if display_name is not None:
         display_name = _checked_name(display_name)
     with engine.begin() as conn:
-        tenant_id = resolve_tenant(conn, tenant)
+        tenant_id = _lock(conn, tenant)
         person = _person(conn, tenant_id, email, lock=True)
         if person is None:
             user_id = str(
@@ -177,7 +248,18 @@ def invite(
                 text("UPDATE users SET status = 'invited' WHERE id = CAST(:u AS uuid)"),
                 {"u": user_id},
             )
-        set_roles(conn, tenant_id, user_id, roles, ())
+        added, _ = set_roles(conn, tenant_id, user_id, roles, ())
+        _record(
+            conn,
+            tenant_id,
+            "invite",
+            user_id,
+            base=None if person is None else person.revision,
+            email=email if person is None else person.email,
+            name=display_name if person is None else None,
+            added=added,
+        )
+        _keep_pair(conn, tenant_id, allow_no_governing_pair)
     return user_id
 
 
@@ -204,55 +286,108 @@ def link(engine: Engine, tenant: str, email: str, *, issuer: str, subject: str) 
         )
 
 
-def disable(engine: Engine, tenant: str, email: str, *, now: datetime | None = None) -> int:
+def disable(
+    engine: Engine,
+    tenant: str,
+    email: str,
+    *,
+    now: datetime | None = None,
+    allow_no_governing_pair: bool = False,
+) -> int:
     """Disables a person and revokes their sessions in one transaction. Returns how many."""
     with engine.begin() as conn:
-        tenant_id = resolve_tenant(conn, tenant)
+        tenant_id = _lock(conn, tenant)
         person = _require_person(conn, tenant_id, email)
         conn.execute(
             text("UPDATE users SET status = 'disabled' WHERE id = CAST(:u AS uuid)"),
             {"u": person.user_id},
         )
+        if person.status != "disabled":
+            _record(conn, tenant_id, "disable", person.user_id, base=person.revision)
+        _keep_pair(conn, tenant_id, allow_no_governing_pair)
         return revoke_user_sessions(conn, person.user_id, now or utc_now())
 
 
 def disable_user(
-    engine: Engine, tenant_id: str, user_id: str, *, now: datetime | None = None
+    engine: Engine,
+    tenant_id: str,
+    user_id: str,
+    *,
+    now: datetime | None = None,
+    allow_no_governing_pair: bool = False,
 ) -> int:
-    """The same as `disable`, by user id (services, and tests)."""
+    """The same as `disable`, by user id (services, and tests). A service isn't recorded as a
+    people change: people changes are about people."""
     with engine.begin() as conn:
-        done = conn.execute(
-            text(
-                "UPDATE users SET status = 'disabled' "
-                "WHERE tenant_id = CAST(:t AS uuid) AND id = CAST(:u AS uuid)"
-            ),
-            {"t": tenant_id, "u": user_id},
+        lock_tenant(conn, tenant_id)
+        before = (
+            conn.execute(
+                text(
+                    "SELECT kind, status, auth_revision FROM users "
+                    "WHERE tenant_id = CAST(:t AS uuid) AND id = CAST(:u AS uuid) FOR UPDATE"
+                ),
+                {"t": tenant_id, "u": user_id},
+            )
+            .mappings()
+            .first()
         )
-        if not done.rowcount:
+        if before is None:
             raise AdminError("no such user in this tenant")
+        conn.execute(
+            text("UPDATE users SET status = 'disabled' WHERE id = CAST(:u AS uuid)"),
+            {"u": user_id},
+        )
+        if before["kind"] == "person" and before["status"] != "disabled":
+            _record(conn, tenant_id, "disable", user_id, base=int(before["auth_revision"]))
+        _keep_pair(conn, tenant_id, allow_no_governing_pair)
         return revoke_user_sessions(conn, user_id, now or utc_now())
 
 
-def enable(engine: Engine, tenant: str, email: str) -> str:
+def enable(
+    engine: Engine, tenant: str, email: str, *, allow_no_governing_pair: bool = False
+) -> str:
     """Re-enables a person: active if linked, else invited again. Returns the new status."""
     with engine.begin() as conn:
-        tenant_id = resolve_tenant(conn, tenant)
+        tenant_id = _lock(conn, tenant)
         person = _require_person(conn, tenant_id, email)
         status = "active" if _has_link(conn, person.user_id) else "invited"
         conn.execute(
             text("UPDATE users SET status = :s WHERE id = CAST(:u AS uuid)"),
             {"s": status, "u": person.user_id},
         )
+        if person.status == "disabled":
+            _record(conn, tenant_id, "enable", person.user_id, base=person.revision)
+        _keep_pair(conn, tenant_id, allow_no_governing_pair)
         return status
 
 
 def change_roles(
-    engine: Engine, tenant: str, email: str, *, add: Sequence[str], remove: Sequence[str]
+    engine: Engine,
+    tenant: str,
+    email: str,
+    *,
+    add: Sequence[str],
+    remove: Sequence[str],
+    allow_no_governing_pair: bool = False,
 ) -> list[str]:
     with engine.begin() as conn:
-        tenant_id = resolve_tenant(conn, tenant)
+        tenant_id = _lock(conn, tenant)
         person = _require_person(conn, tenant_id, email)
-        set_roles(conn, tenant_id, person.user_id, add, remove)
+        added, removed = set_roles(conn, tenant_id, person.user_id, add, remove)
+        both = set(added) & set(removed)  # added and then removed again: no change to record
+        added = [r for r in added if r not in both]
+        removed = [r for r in removed if r not in both]
+        if added or removed:
+            _record(
+                conn,
+                tenant_id,
+                "roles",
+                person.user_id,
+                base=person.revision,
+                added=added,
+                removed=removed,
+            )
+        _keep_pair(conn, tenant_id, allow_no_governing_pair)
         return roles_of(conn, tenant_id, person.user_id)
 
 

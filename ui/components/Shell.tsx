@@ -2,6 +2,7 @@ import Link from "next/link";
 import { logout } from "@/app/actions";
 import type { MeView } from "@/lib/api-types";
 import { personLabel } from "@/lib/person-label";
+import { canReadPeople } from "@/lib/people-view";
 import { canReadSettings } from "@/lib/settings-view";
 
 export function Shell({ me, children }: { me: MeView; children: React.ReactNode }) {
@@ -18,6 +19,7 @@ export function Shell({ me, children }: { me: MeView; children: React.ReactNode 
         <Link href="/approvals">Approvals</Link>
         <Link href="/review">Review</Link>
         {canReadSettings(me.roles) && <Link href="/settings">Settings</Link>}
+        {canReadPeople(me.roles) && <Link href="/people">People</Link>}
         <span className="spacer" />
         <span className="muted">
           <span title={label.title}>{label.text}</span> · {me.roles.join(", ") || "no roles"}

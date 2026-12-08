@@ -65,8 +65,10 @@ Setup: [docs/salesforce.md](docs/salesforce.md).
 ## Sign in with your identity provider
 
 The demo and `make dev-tokens` use static tokens, which are for development only. Real people
-sign in through an OpenID Connect provider (`GAWE_AUTH=oidc`): only people an operator invited
-can sign in, roles come from GAWE's database, and sessions last an hour. Scripts use the
+sign in through an OpenID Connect provider (`GAWE_AUTH=oidc`): only invited people can sign in,
+roles come from GAWE's database, and sessions last an hour. An admin invites people and changes
+their roles on the People page; anything that adds access waits for a different security
+approver, and the company always keeps an admin and a separate security approver. Scripts use the
 provider's client-credentials tokens and see only the runs they started. `make oidc-dev` sets it
 up against a local Keycloak test realm. Setup and providers: [docs/oidc.md](docs/oidc.md).
 

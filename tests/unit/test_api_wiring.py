@@ -54,3 +54,17 @@ def test_missing_tool_implementation_is_refused() -> None:
             provider=FakeProvider([]),
             background=InlineBackground(),
         )
+
+
+def test_the_people_engine_rule_cant_be_loosened() -> None:
+    from gawe.api.wiring import builtin_rules
+    from gawe.core.policy.rules import parse_rules
+
+    loose = parse_rules(
+        "rules:\n  - id: app-allows-people\n    effect: allow\n    reason: r\n"
+        "    when: {tool: gawe.people.apply}\n"
+    )
+    with pytest.raises(ValueError, match="gawe.people.apply"):
+        builtin_rules(loose, settings=False, people=True)
+    rules = builtin_rules((), settings=False, people=True)
+    assert [r.id for r in rules] == ["gawe-people-change-needs-security"]

@@ -23,7 +23,7 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from gawe.api import trace as step_trace
@@ -35,6 +35,8 @@ from gawe.api.errors import (
     ConflictError,
     ForbiddenError,
     NotFoundError,
+    PeopleRefusedError,
+    PeopleUnavailableError,
     TooManyRequestsError,
 )
 from gawe.api.record_evidence import RecordPresenter
@@ -53,8 +55,13 @@ from gawe.api.schemas import (
     HandoffMarkView,
     HandoffView,
     HistoryItemView,
+    MemberView,
+    PeopleChangeView,
+    PeoplePreviewView,
+    PeopleProposalView,
     ProposalView,
     ReviewItemView,
+    RoleUseView,
     RunView,
     SettingsVersionView,
     SettingsView,
@@ -65,6 +72,12 @@ from gawe.api.schemas import (
     VerificationView,
 )
 from gawe.api.settings_runs import SettingsChanges
+from gawe.auth.people_changes import STATES, PeopleChangeRefused
+
+if TYPE_CHECKING:
+    from gawe.api.people_runs import PeopleRuns
+    from gawe.auth.people_changes import ChangeRequest, PeopleChange
+    from gawe.maintenance.people import PeopleChangeJobs
 from gawe.api.undo import UndoRefused, UndoRuns
 from gawe.core.anchor import Anchorer
 from gawe.core.approvals import (
@@ -124,6 +137,10 @@ from gawe.maintenance.runner import MaintenanceRunner
 ADMIN_ROLE = "admin"
 # M30: who may read a tenant's settings and proposals.
 SETTINGS_READERS = frozenset({"admin", "security_admin"})
+# M33 D8: who sees people and their changes; only an admin proposes.
+PEOPLE_MANAGERS = frozenset({"admin", "security_admin"})
+# Profiles only the server starts runs for: never listed, never started by a request.
+SERVER_PROFILES = frozenset({"undo", "settings", "people"})
 AUDIT_ACTOR = "gawe.api"
 
 
@@ -162,6 +179,8 @@ class ApiService:
         profiles: frozenset[str],
         undo: UndoRuns | None = None,
         settings: SettingsChanges | None = None,
+        people: "PeopleRuns | None" = None,
+        people_jobs: "PeopleChangeJobs | None" = None,
         record_presenter: RecordPresenter | None = None,
         limits: Limits | None = None,
         anchorer: Anchorer | None = None,
@@ -195,6 +214,8 @@ class ApiService:
         self._profiles = profiles
         self._undo = undo
         self._settings = settings
+        self._people = people
+        self._people_jobs = people_jobs
         self._record_presenter = record_presenter
         self._limits = limits or Limits()
         self._anchorer = anchorer or Anchorer(audit, [])
@@ -224,7 +245,7 @@ class ApiService:
 
     def list_profiles(self, who: Identity) -> list[str]:
         """The profiles a run may be started with here, so the UI offers only those."""
-        return sorted(self._profiles - {"undo", "settings"})
+        return sorted(self._profiles - SERVER_PROFILES)
 
     # -- runs -----------------------------------------------------------------------------
 
@@ -257,7 +278,7 @@ class ApiService:
             raise BadRequestError("objective is required")
         if len(objective) > MAX_OBJECTIVE_CHARS:
             raise BadRequestError(f"objective is longer than {MAX_OBJECTIVE_CHARS} characters")
-        if profile in {"undo", "settings"} or profile not in self._profiles:
+        if profile in SERVER_PROFILES or profile not in self._profiles:
             raise BadRequestError("unknown profile")
         source = self._sources.get(profile)
         if source is None and source_id is not None:
@@ -405,6 +426,119 @@ class ApiService:
         self.kick(run.run_id)
         return proposal, self._run_view(self._runs.get(run.run_id))
 
+    def propose_people_change(
+        self, who: Identity, request: "ChangeRequest"
+    ) -> tuple["PeopleChange", RunView | None]:
+        """M33: record a change to a person. A removal or a disable applies at once; anything
+        that adds starts the run that applies it once a security approver agrees. Raises
+        `PeopleChangeRefused` with its code; only an admin proposes."""
+        if self._people is None:
+            raise PeopleUnavailableError()
+        change, run = self._people.propose(who, request, self._orch.start_run)
+        if run is None:
+            return change, None
+        self.kick(run.run_id)
+        return change, self._run_view(self._runs.get(run.run_id))
+
+    # -- people (M33 D8) ------------------------------------------------------------------
+
+    def _people_for(self, who: Identity, roles: frozenset[str] = PEOPLE_MANAGERS) -> "PeopleRuns":
+        if self._people is None:
+            raise PeopleUnavailableError()
+        if not who.roles & roles:
+            raise ForbiddenError(
+                "only an admin proposes people changes"
+                if roles == frozenset({"admin"})
+                else "only admins and security admins see people"
+            )
+        return self._people
+
+    @staticmethod
+    def _people_change_view(change: "PeopleChange") -> PeopleChangeView:
+        return PeopleChangeView(
+            change_id=change.id,
+            kind=change.kind,
+            subject=change.subject,
+            email=change.email,
+            name=change.display_name,
+            roles_added=change.roles_added,
+            roles_removed=change.roles_removed,
+            needs_approval=change.needs_approval,
+            base_revision=change.base_revision,
+            proposed_by=change.proposed_by,
+            source=change.source,
+            run_id=change.run_id,
+            approval_id=change.approval_id,
+            state=change.state,
+            code=change.code,
+            created_at=change.created_at,
+            settled_at=change.settled_at,
+        )
+
+    def people_members(self, who: Identity) -> list[MemberView]:
+        people = self._people_for(who)
+        return [
+            MemberView(
+                user_id=m.user_id,
+                email=m.email,
+                name=m.display_name,
+                status=m.status,
+                linked=m.linked,
+                roles=tuple(sorted(m.roles)),
+                revision=m.revision,
+            )
+            for m in people.store.members(who.tenant_id)
+            if m.kind == "person"
+        ]
+
+    def people_changes(
+        self, who: Identity, *, subject: str | None, state: str | None, limit: int
+    ) -> list[PeopleChangeView]:
+        people = self._people_for(who)
+        if state is not None and state not in STATES:
+            raise BadRequestError("unknown state")
+        changes = people.store.list(
+            who.tenant_id, subject=subject, state=state, limit=min(limit, self._limits.max_list)
+        )
+        return [self._people_change_view(c) for c in changes]
+
+    def people_change(self, who: Identity, change_id: str) -> PeopleChangeView:
+        people = self._people_for(who)
+        change = people.store.get(who.tenant_id, change_id)
+        if change is None:
+            raise NotFoundError("change not found")
+        return self._people_change_view(change)
+
+    def propose_people(self, who: Identity, request: "ChangeRequest") -> PeopleProposalView:
+        """The route's call: an admin proposes; a refusal is answered with its code only."""
+        people = self._people_for(who, frozenset({"admin"}))
+        roles_now = {m.user_id: m.roles for m in people.store.members(who.tenant_id)}
+        try:
+            change, run = self.propose_people_change(who, request)
+        except PeopleChangeRefused as exc:
+            raise PeopleRefusedError(exc.code) from None
+        # Before: the person as they were just before; a new invite had nobody.
+        before = roles_now.get(change.subject, frozenset()) if change.subject else frozenset()
+        preview = people.preview(change, frozenset(before))
+        return PeopleProposalView(
+            change=self._people_change_view(change),
+            preview=PeoplePreviewView(
+                roles_before=tuple(preview["roles_before"]),
+                roles_after=tuple(preview["roles_after"]),
+                added_roles=tuple(
+                    RoleUseView(
+                        role=role,
+                        approves=tuple({"rule_id": i, "reason": r} for i, r in use.approves),
+                        requires=use.requires,
+                        marks_done=use.marks_done,
+                    )
+                    for role, use in preview["added_role_uses"].items()
+                ),
+                reads_every_run=preview["reads_every_run"],
+            ),
+            run=run,
+        )
+
     def request_undo(self, who: Identity, run_id: str, step_id: str) -> RunView:
         run = self._own_run(who, run_id)
         step = self._find_step(run_id, step_id)
@@ -527,6 +661,8 @@ class ApiService:
         for record in self._approval_store.open_approvals():
             if record.approver_role not in who.roles or record.requested_by == who.user_id:
                 continue
+            if self._approvals.subject_of(record) == who.user_id:
+                continue  # M33 D3: nobody is offered a change to their own access
             run = self._find_run(record.run_id)
             if run is None or run.tenant_id != who.tenant_id:
                 continue
@@ -802,7 +938,11 @@ class ApiService:
         a run (M30). Call once at startup; safe to call repeatedly."""
         if self._settings is not None:
             self._settings.recover()
-        return resume_interrupted(self._runs, self.kick)
+        resumed = resume_interrupted(self._runs, self.kick)
+        if self._people_jobs is not None:
+            # M33: the sweep's pass, once: orphans, expired approvals, runs ended unsettled.
+            self._people_jobs.run_once()
+        return resumed
 
     def kick(self, run_id: str) -> None:
         """Drive the run on the background pool (resume, recovery, scheduled continuation)."""

@@ -125,6 +125,25 @@ def test_self_approval_is_refused(env: Env) -> None:
     assert env.store.get(rec.approval_id).is_open
 
 
+def test_nobody_decides_a_change_to_their_own_access(env: Env) -> None:
+    # M33 D3: a subject resolver names who the approved action changes; that person can't decide
+    # it, either way, even holding the approver role. Other approvals are untouched.
+    env.service.add_subjects(lambda record: "bob" if record.step_id == "people" else None)
+    rec = env.request(step="people")
+    for decision in ("approved", "rejected"):
+        with pytest.raises(SeparationOfDutiesError, match="their own access"):
+            env.service.decide(rec.approval_id, decider=BOB, decision=decision, action_hash=H)  # type: ignore[arg-type]
+    assert env.store.get(rec.approval_id).is_open
+    assert env.audit_types()[-1] == "approval.refused"
+    other = env.request(step="s2")
+    assert (
+        env.service.decide(
+            other.approval_id, decider=BOB, decision="approved", action_hash=H
+        ).decided_by
+        == "bob"
+    )
+
+
 def test_approver_needs_the_named_role(env: Env) -> None:
     rec = env.request()
     with pytest.raises(ApproverNotAuthorizedError):

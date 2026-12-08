@@ -401,3 +401,81 @@ export type SettingsChange = {
   now: Record<string, unknown>;
   dry_run: DryRunView | null;
 };
+
+// M33: the tenant's people, their changes, and a proposal's preview (OIDC mode only).
+export type PersonStatus = "invited" | "active" | "disabled";
+
+export type MemberView = {
+  user_id: string;
+  email: string | null;
+  name: string | null;
+  status: PersonStatus;
+  linked: boolean; // has signed in with a provider
+  roles: string[];
+  revision: number;
+};
+
+export type PeopleChangeKind = "invite" | "roles" | "disable" | "enable";
+
+export type PeopleChangeView = {
+  change_id: string;
+  kind: PeopleChangeKind;
+  subject: string | null; // null until a new invite applies
+  email: string | null;
+  name: string | null;
+  roles_added: string[];
+  roles_removed: string[];
+  needs_approval: boolean;
+  base_revision: number | null;
+  proposed_by: string | null;
+  source: "api" | "operator";
+  run_id: string | null;
+  approval_id: string | null;
+  state: "proposed" | "applied" | "rejected" | "expired" | "cancelled" | "superseded" | "refused";
+  code: string | null;
+  created_at: string;
+  settled_at: string | null;
+};
+
+export type RoleUseView = {
+  role: string;
+  approves: { rule_id: string; reason: string }[];
+  requires: string[];
+  marks_done: string[];
+};
+
+export type PeoplePreviewView = {
+  roles_before: string[];
+  roles_after: string[];
+  added_roles: RoleUseView[];
+  reads_every_run: boolean;
+};
+
+export type PeopleProposalView = {
+  change: PeopleChangeView;
+  preview: PeoplePreviewView;
+  run: RunView | null;
+};
+
+export type PeopleChangeInput = {
+  kind: PeopleChangeKind;
+  user_id?: string;
+  email?: string;
+  name?: string;
+  add?: string[];
+  remove?: string[];
+};
+
+// What a people approval's preparation carries for the approver (M33), under `people_change`.
+export type PeopleChange = {
+  change_id: string;
+  kind: PeopleChangeKind;
+  subject: string | null;
+  email: string | null;
+  display_name: string | null;
+  proposed_by: string | null;
+  roles_before: string[];
+  roles_after: string[];
+  roles_added: string[];
+  roles_removed: string[];
+};

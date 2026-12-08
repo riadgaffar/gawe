@@ -136,7 +136,7 @@ def main(argv: list[str]) -> int:
 
     for email, role in PEOPLE:
         try:
-            commands.invite(engine, tenant_id, email, roles=[role])
+            commands.invite(engine, tenant_id, email, roles=[role], allow_no_governing_pair=True)
             print(f"invited {email} ({role})")
         except commands.AdminError as exc:
             print(f"left {email} as is: {exc}")

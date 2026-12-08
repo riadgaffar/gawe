@@ -8,6 +8,10 @@ import type {
   HandoffInput,
   HandoffView,
   MeView,
+  MemberView,
+  PeopleChangeInput,
+  PeopleChangeView,
+  PeopleProposalView,
   PersonView,
   ProfileInputs,
   ProposalView,
@@ -96,6 +100,12 @@ export function createClient(options: { baseUrl: string; token: string; fetchImp
       call<ProposalView>("POST", "/v1/settings/proposals", { app, settings }),
     proposal: (version: number) =>
       call<ProposalView>("GET", `/v1/settings/proposals/${enc(String(version))}`),
+    // M33: people in OIDC mode. In token mode every one of these answers 404 people_need_oidc.
+    members: () => call<MemberView[]>("GET", "/v1/people/members"),
+    peopleChanges: (limit = 50) =>
+      call<PeopleChangeView[]>("GET", `/v1/people/changes?limit=${limit}`),
+    proposePeople: (input: PeopleChangeInput) =>
+      call<PeopleProposalView>("POST", "/v1/people/changes", input),
   };
 }
 

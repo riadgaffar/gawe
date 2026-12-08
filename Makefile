@@ -127,7 +127,7 @@ oidc-dev:  ## M32: local Keycloak, provider file, invites and services; prints t
 test-oidc-live:  ## M32: live sign-in tests against the local Keycloak (make oidc-dev first)
 	@set -a; . ./.env; set +a; GAWE_OIDC_LIVE=1 \
 	GAWE_TEST_DATABASE_URL="postgresql+psycopg://$$GAWE_DB_USER:$$GAWE_DB_PASSWORD@127.0.0.1:$${GAWE_DB_PORT:-5432}/$$GAWE_DB_NAME" \
-	pytest tests/live/test_oidc_keycloak.py -v -p no:cacheprovider --no-cov
+	pytest tests/live/test_oidc_keycloak.py tests/live/test_people_keycloak.py -v -p no:cacheprovider --no-cov
 
 check-docs:  ## every threat-model row must name an existing test
 	python scripts/check_threat_model.py

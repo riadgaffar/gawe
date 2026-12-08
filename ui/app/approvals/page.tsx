@@ -1,6 +1,7 @@
 import { Shell } from "@/components/Shell";
 import { lookUpPeople } from "@/lib/people";
 import { personLabel } from "@/lib/person-label";
+import { peopleChange } from "@/lib/people-view";
 import { requireSession } from "@/lib/session";
 import { ApprovalCard } from "./ApprovalCard";
 import { HandoffCard } from "./HandoffCard";
@@ -12,6 +13,7 @@ export default async function ApprovalsPage() {
   const [approvals, handoffs] = await Promise.all([client.inbox(), client.handoffs()]);
   const people = await lookUpPeople(client.people, [
     ...approvals.map((a) => a.requested_by),
+    ...approvals.map((a) => peopleChange(a)?.proposed_by),
     ...handoffs.map((h) => h.requested_by),
   ]);
   const requester = (id: string) => personLabel(id, people, "line").text;
@@ -29,6 +31,7 @@ export default async function ApprovalsPage() {
             key={approval.approval_id}
             approval={approval}
             requestedBy={requester(approval.requested_by)}
+            people={people}
           />
         ))
       )}

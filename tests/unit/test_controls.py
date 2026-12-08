@@ -56,6 +56,14 @@ ROUTES = {
     ("POST", "/v1/auth/signout"),  # revokes the caller's session
     # M36: reads people's names and invite emails for display; changes nothing.
     ("GET", "/v1/people"),
+    # M33: people and roles. Who holds a role decides who may approve, so these sit with the
+    # settings routes: an addition only starts a people run a security approver must agree to;
+    # a removal or a disable, which only takes authority away, applies at once (D2). Neither
+    # touches a rule, a condition, a credential or a key.
+    ("GET", "/v1/people/members"),  # reads the tenant's people, their status and roles
+    ("POST", "/v1/people/changes"),  # an admin's proposal: a people run, or an immediate removal
+    ("GET", "/v1/people/changes"),  # reads the history of changes
+    ("GET", "/v1/people/changes/{change_id}"),  # reads one change
 }
 
 

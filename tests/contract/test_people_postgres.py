@@ -35,7 +35,9 @@ def engine(pg_engine: Any) -> Any:
 
 def person(engine: Any, name: str | None, tenant: str = TENANT, **kw: Any) -> str:
     email = f"p-{uuid.uuid4().hex[:10]}@example.test"
-    return commands.invite(engine, tenant, email, display_name=name, **kw)
+    return commands.invite(
+        engine, tenant, email, display_name=name, **kw, allow_no_governing_pair=True
+    )
 
 
 def email_of(engine: Any, user_id: str) -> str:
@@ -86,8 +88,10 @@ def test_a_service_has_no_email(engine: Any) -> None:
 
 def test_a_disabled_person_is_still_returned(engine: Any) -> None:
     email = f"p-{uuid.uuid4().hex[:10]}@example.test"
-    gone = commands.invite(engine, TENANT, email, display_name="Gone Person")
-    commands.disable(engine, TENANT, email)
+    gone = commands.invite(
+        engine, TENANT, email, display_name="Gone Person", allow_no_governing_pair=True
+    )
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
     assert [p.name for p in PostgresPeople(engine).lookup(TENANT, [gone])] == ["Gone Person"]
 
 

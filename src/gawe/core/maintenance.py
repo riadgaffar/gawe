@@ -18,7 +18,7 @@ class JobConflictError(Exception):
 
 
 # Kinds that belong to a tenant rather than a run: their run fields are all null.
-TENANT_KINDS = frozenset({"daily_review"})
+TENANT_KINDS = frozenset({"daily_review", "people_changes"})
 
 
 class MaintenanceJob(FrozenModel):

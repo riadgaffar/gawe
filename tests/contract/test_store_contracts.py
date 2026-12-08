@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from gawe.core.approvals import (
+    SYSTEM_ACTOR,
     ApprovalAlreadyDecidedError,
     ApprovalAlreadyOpenError,
     ApprovalNotFoundError,
@@ -189,6 +190,31 @@ def test_decision_is_recorded_once(backend: Backend) -> None:
     with pytest.raises(ApprovalAlreadyDecidedError):
         backend.approvals.record_decision(
             record.approval_id, decided_by=BOB, decision="rejected", comment=None, decided_at=T0
+        )
+
+
+def test_the_system_closes_an_approval_by_rejecting_it(backend: Backend) -> None:
+    # `close_for_run`'s write: a rejection with the system as decider. On Postgres that has no
+    # user (0018); it reads back the same as in memory, and like any decision it is final.
+    add_step(backend)
+    record = approval(backend)
+    backend.approvals.add(record)
+    closed = backend.approvals.record_decision(
+        record.approval_id,
+        decided_by=SYSTEM_ACTOR,
+        decision="rejected",
+        comment="run_cancelled",
+        decided_at=T0 + timedelta(minutes=5),
+    )
+    assert backend.approvals.get(record.approval_id) == closed
+    assert (closed.decision, closed.decided_by, closed.comment) == (
+        "rejected",
+        SYSTEM_ACTOR,
+        "run_cancelled",
+    )
+    with pytest.raises(ApprovalAlreadyDecidedError):
+        backend.approvals.record_decision(
+            record.approval_id, decided_by=BOB, decision="approved", comment=None, decided_at=T0
         )
 
 

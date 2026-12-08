@@ -259,8 +259,12 @@ class Gawe:
 
 @pytest.fixture(scope="module")
 def invited(pg_engine: Any) -> Any:  # noqa: F811
-    commands.invite(pg_engine, TENANT, EMAILS["alice"], roles=["case_manager"])
-    commands.invite(pg_engine, TENANT, EMAILS["bob"], roles=["legal_reviewer"])
+    commands.invite(
+        pg_engine, TENANT, EMAILS["alice"], roles=["case_manager"], allow_no_governing_pair=True
+    )
+    commands.invite(
+        pg_engine, TENANT, EMAILS["bob"], roles=["legal_reviewer"], allow_no_governing_pair=True
+    )
     for client in ("gawe-script-a", "gawe-script-b"):
         commands.add_service(
             pg_engine,
@@ -426,11 +430,16 @@ def test_sign_out_and_disable_end_an_open_stream_within_the_bound(
     alice = gawe.sign_in(browser, "alice")  # Keycloak's session: no form this time
     try:
         after_disable = _seconds_until_stream_ends(
-            gawe, alice, run_id, lambda: commands.disable(gawe.engine, TENANT, EMAILS["alice"])
+            gawe,
+            alice,
+            run_id,
+            lambda: commands.disable(
+                gawe.engine, TENANT, EMAILS["alice"], allow_no_governing_pair=True
+            ),
         )
         assert gawe.http.get("/v1/me", headers=gawe.h(alice)).status_code == 401
     finally:
-        commands.enable(gawe.engine, TENANT, EMAILS["alice"])
+        commands.enable(gawe.engine, TENANT, EMAILS["alice"], allow_no_governing_pair=True)
     record("stream_end_seconds", {"sign_out": after_sign_out, "disable": after_disable})
     assert after_sign_out <= 6.5 and after_disable <= 6.5
 

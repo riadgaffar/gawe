@@ -79,6 +79,10 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/settings` | `admin`, `security_admin` | the app's settings and their versions, see [Changing settings](#changing-settings-m30) |
 | `POST /v1/settings/proposals` | `admin` | propose new settings: starts a settings run a `security_admin` decides |
 | `GET /v1/settings/proposals/{version}` | `admin`, `security_admin` | a proposal and its dry run |
+| `GET /v1/people/members` | `admin`, `security_admin`, OIDC mode only | the tenant's people with status and roles, see [Changing people](#changing-people-m33) |
+| `POST /v1/people/changes` | `admin`, OIDC mode only | invite someone or change a person's roles or status: `201` with the change, its preview and the run a `security_admin` decides, or `202` when it applied at once |
+| `GET /v1/people/changes?subject=&state=&limit=` | `admin`, `security_admin`, OIDC mode only | the recorded changes, newest first |
+| `GET /v1/people/changes/{id}` | `admin`, `security_admin`, OIDC mode only | one change |
 | `POST /v1/runs` | any user, *service* | start a run: `{objective, profile, document?, source_id?, model_mode?}`. Returns `201` with the new run; planning and execution continue in the background. See [Runs started from a record](#runs-started-from-a-record) |
 | `GET /v1/runs?limit=` | any user, *service* | the tenant's runs, newest first; for a service, only the runs it started |
 | `GET /v1/runs/{id}` | any user in tenant, *service* (its own runs) | run, steps, policy outcome and evaluated checks per step, each write step's verification record, the conditions it is only checked against (`checked_not_enforced`, see [What targets guarantee](#what-targets-guarantee)), and who decided its approval, when and why (`decision`, see [Decisions and reasons](#decisions-and-reasons-m34)) |
@@ -564,6 +568,84 @@ provider, every line that records a decision or a request ("Rejected by …", "R
 "proposed by …") shows the email, or the user id, beside the name: neither can be chosen in GAWE,
 and both are unique in the tenant.
 
+## Changing people (M33)
+
+In OIDC mode a company changes its own people through governed runs, as it changes its settings
+(M30). In token mode people come from the tokens file, and every route below answers `404`
+`people_need_oidc`. The operator commands ([OIDC](oidc.md#operator-commands)) stay, for first
+setup and recovery, and are recorded the same way.
+
+1. An `admin` proposes (`POST /v1/people/changes`):
+
+   | `kind` | Fields | Needs approval |
+   |---|---|---|
+   | `invite` | `email`, `name?`, `add` | always |
+   | `roles` | `user_id`, `add`, `remove` | when it adds a role, even if it also removes |
+   | `disable` | `user_id` | never: applies at once |
+   | `enable` | `user_id` | always |
+
+   The change is checked against the company as it is now and recorded with the person's
+   authorization revision (a new invite records "nobody with this email"). Roles already held
+   are dropped from `add` and roles not held from `remove`; a change left with nothing to do is
+   refused `no_change` and nothing is recorded.
+2. A change that needs approval starts a run with the `people` profile. The server writes its
+   one step, `gawe.people.apply`, a trusted-only tool no model plan can name, and the engine's
+   rule `gawe-people-change-needs-security` sends it to a `security_admin`; no app's rules can
+   loosen it. The approver is never the proposer nor the person being changed: that person
+   doesn't see the approval in their inbox, and deciding it is refused `self_approval`. The
+   approval's preparation, `people_change`, holds the person's email and name, their roles before
+   and after, and who proposed it.
+3. The change applies through one database function, `apply_people_change`, which checks
+   everything again under a lock on the tenant: the approval (the run's step, the action hash,
+   the role, the expiry, the decider unchanged since deciding and still an active
+   `security_admin`, used once), the person's revision, the roles, and that the company keeps a
+   governing pair afterwards. A refusal changes nothing and is recorded with its code. Removals
+   and disabling apply in the request itself; the answer is `202` with no run.
+4. Each role is read on every request, so a change counts from the person's next request.
+   Disabling ends their sessions.
+
+**The answer** to a proposal is `{change, preview, run}`. `preview` is
+`{roles_before, roles_after, added_roles, reads_every_run}`: for each added role, the rules it
+approves under (`{rule_id, reason}`), the tools that require it (`requires`) and the prepare-only
+tools it marks done (`marks_done`), from the rules and tools loaded now. `reads_every_run` is true
+for an invite and an enable: every active person can read every run in the company.
+
+**A change** is `{change_id, kind, subject, email, name, roles_added, roles_removed,
+needs_approval, base_revision, proposed_by, source, run_id, approval_id, state, code, created_at,
+settled_at}`. `subject` is null for a new invite until it applies; `source` is `api` or
+`operator`. States: `proposed`, then one of `applied`, `rejected` (the approval was rejected),
+`expired`, `cancelled` (the run was cancelled, or no run was created within five minutes),
+`superseded` (the person changed first) or `refused` (`code` says why: the function's refusal, or
+`policy_denied`). A settled change never changes.
+
+**A member** is `{user_id, email, name, status, linked, roles, revision}`, newest first; scripts
+aren't listed. `status` is `invited`, `active` or `disabled`; `linked` is whether they have signed
+in.
+
+**Refusals** carry the code only, never an email or a name. `invite_pending` (an invite for that
+email is already open) and `person_changed` are `409`; every other code is `422`:
+`unknown_person` (another tenant's person looks the same), `not_a_person`, `self_change`,
+`unknown_role` (nothing loaded uses it), `bad_role_name`, `bad_email`, `bad_name`, `bad_request` (a
+field that doesn't belong to the kind), `already_linked`, `person_disabled`, `already_active`,
+`no_change` and `no_governing_pair`. A body that fails validation is `422` `validation_error`.
+Codes the function records on a refused change also include `approval_missing`,
+`approval_rejected`, `approval_mismatch`, `approval_expired`, `approval_void`, `approval_reused`
+and `self_approval`.
+
+**A governing pair.** Every change keeps an active `admin` and a different active
+`security_admin`. One person holding both isn't a pair. A company without a pair can't change
+people through the API; an operator sets one up with `--allow-no-governing-pair`.
+
+**The sweep** (`people_changes` jobs) settles what no run drives: it cancels a change whose run
+was never created after five minutes, drives a run whose approval expired while it waited (the
+change ends `expired`), and settles a change whose run ended but left it open. Its heartbeat's
+overdue count is the open changes whose approval expired more than two intervals ago; it stays
+at zero while the sweep runs.
+
+**Retries.** There is no request key. A retried proposal is a second proposal: a second invite is
+refused `invite_pending`; of two changes to one person, one applies and the other is
+`superseded`; after the first applied, a retry that would do nothing is refused `no_change`.
+
 ## What targets guarantee
 
 Each app declares, per write tool version, what its target system guarantees, and startup
@@ -825,12 +907,14 @@ a signed timestamp checkpoint needs a fresh token for its own digest.
 
 The API process runs a maintenance runner through its lifespan: one tick at startup, then every
 `GAWE_MAINTENANCE_INTERVAL_SECONDS` (default 30), whether or not requests arrive. Shutdown stops
-scheduling, lets a tick in progress finish and releases the runner's thread. There are three job
+scheduling, lets a tick in progress finish and releases the runner's thread. There are four job
 kinds:
 
 - `write_readback`: independent verification of each write, described below.
 - `grant_expiry`: revokes a grant at its end date (apps that grant access).
 - `daily_review`: each tenant's next-day review.
+- `people_changes`: settles people changes no run drives (OIDC mode); see
+  [Changing people](#changing-people-m33).
 
 Each tick claims due jobs in pages of `GAWE_MAINTENANCE_BATCH_SIZE` (default 50, at most
 500) up to `GAWE_MAINTENANCE_MAX_JOBS` (default 500, at most 10000) per tick, in due-time order.

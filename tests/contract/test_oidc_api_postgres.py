@@ -207,7 +207,7 @@ def unique(prefix: str) -> str:
 
 def invite(engine: Any, roles: tuple[str, ...] = ("case_manager",)) -> tuple[str, str]:
     email = f"{unique('p')}@example.test"
-    return email, commands.invite(engine, TENANT, email, roles=roles)
+    return email, commands.invite(engine, TENANT, email, roles=roles, allow_no_governing_pair=True)
 
 
 def refused(r: Any) -> bool:
@@ -379,7 +379,7 @@ def test_nobody_invited_and_a_disabled_person_are_refused(env: Env) -> None:
     env.answer(query, sub=unique("s"), email=f"{unique('nobody')}@example.test")
     assert refused(env.finish(query))
     email, _ = invite(env.engine)
-    commands.disable(env.engine, TENANT, email)
+    commands.disable(env.engine, TENANT, email, allow_no_governing_pair=True)
     query = env.begin()
     env.answer(query, sub=unique("s"), email=email)
     assert refused(env.finish(query))
@@ -387,7 +387,7 @@ def test_nobody_invited_and_a_disabled_person_are_refused(env: Env) -> None:
 
 def test_an_invite_in_another_tenant_does_not_sign_in_here(env: Env) -> None:
     email = f"{unique('p')}@example.test"
-    commands.invite(env.engine, OTHER_TENANT, email)
+    commands.invite(env.engine, OTHER_TENANT, email, allow_no_governing_pair=True)
     query = env.begin("acme")  # acme signs in to TENANT only
     env.answer(query, sub=unique("s"), email=email)
     assert refused(env.finish(query))
@@ -468,7 +468,7 @@ def test_idle_expiry(env: Env) -> None:
 def test_disable_refuses_the_next_request(env: Env) -> None:
     email, _ = invite(env.engine)
     token = env.sign_in(email, unique("s"))
-    commands.disable(env.engine, TENANT, email)
+    commands.disable(env.engine, TENANT, email, allow_no_governing_pair=True)
     assert env.http.get("/v1/me", headers=env.h(token)).status_code == 401
 
 
@@ -476,7 +476,9 @@ def test_roles_come_from_the_database_each_request(env: Env) -> None:
     email, _ = invite(env.engine, roles=())
     token = env.sign_in(email, unique("s"))
     assert env.http.get("/v1/me", headers=env.h(token)).json()["roles"] == []
-    commands.change_roles(env.engine, TENANT, email, add=["legal_reviewer"], remove=[])
+    commands.change_roles(
+        env.engine, TENANT, email, add=["legal_reviewer"], remove=[], allow_no_governing_pair=True
+    )
     assert env.http.get("/v1/me", headers=env.h(token)).json()["roles"] == ["legal_reviewer"]
 
 
@@ -523,7 +525,10 @@ def test_sign_out_and_disable_end_an_open_stream(env: Env) -> None:
 
     token = env.sign_in(email, subject)
     body = _stream_until_end(
-        env, token, run_id, lambda: commands.disable(env.engine, TENANT, email)
+        env,
+        token,
+        run_id,
+        lambda: commands.disable(env.engine, TENANT, email, allow_no_governing_pair=True),
     )
     assert _end(body) == "signed_out"
 
@@ -583,7 +588,7 @@ def test_a_disabled_service_is_refused(env: Env) -> None:
     subject = _service_user(env)
     token = env.machine_token(subject)
     user = env.auth.authenticate(token).user_id
-    commands.disable_user(env.engine, TENANT, user)
+    commands.disable_user(env.engine, TENANT, user, allow_no_governing_pair=True)
     assert env.http.get("/v1/me", headers=env.h(token)).status_code == 401
 
 
@@ -610,7 +615,10 @@ def test_a_service_stream_stops_at_the_tokens_exp_and_on_disable(env: Env) -> No
     env.clock.offset = timedelta(0)
     user = env.auth.authenticate(token).user_id
     body = _stream_until_end(
-        env, token, run_id, lambda: commands.disable_user(env.engine, TENANT, user)
+        env,
+        token,
+        run_id,
+        lambda: commands.disable_user(env.engine, TENANT, user, allow_no_governing_pair=True),
     )
     assert _end(body) == "signed_out"
 

@@ -62,7 +62,10 @@ from gawe.api.schemas import (
     AuditEventView,
     AuditVerificationView,
     HandoffView,
+    MemberView,
     MeView,
+    PeopleChangeView,
+    PeopleProposalView,
     PersonView,
     ProposalView,
     ReviewItemView,
@@ -74,6 +77,7 @@ from gawe.api.schemas import (
 )
 from gawe.api.service import ApiService
 from gawe.api.throttle import FailureThrottle
+from gawe.auth.people_changes import ChangeRequest
 from gawe.core.audit import AnchorPoint
 from gawe.llm.planner import MAX_OBJECTIVE_CHARS
 from gawe.maintenance.schedule import PeriodicTicker
@@ -123,6 +127,19 @@ class ProposalBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     app: str = Field(min_length=1, max_length=64)
     settings: dict[str, Any]
+
+
+class PeopleChangeBody(BaseModel):
+    """M33 D8: an invite names an email; every other change names the person by `user_id`. The
+    service checks which fields belong to the kind (`bad_request`)."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["invite", "roles", "disable", "enable"]
+    email: str | None = Field(default=None, max_length=320)
+    user_id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=200)
+    add: list[str] = Field(default_factory=list, max_length=32)
+    remove: list[str] = Field(default_factory=list, max_length=32)
 
 
 class DecisionBody(BaseModel):
@@ -438,6 +455,42 @@ def create_app(
     @app.get("/v1/settings/proposals/{version}")
     def proposal(version: int, who: Identity = Depends(identity)) -> ProposalView:
         return service.settings_proposal(who, version)
+
+    @app.get("/v1/people/members")
+    def people_members(who: Identity = Depends(identity)) -> list[MemberView]:
+        return service.people_members(who)
+
+    @app.post("/v1/people/changes", status_code=201)
+    def propose_people_change(
+        body: PeopleChangeBody, response: Response, who: Identity = Depends(identity)
+    ) -> PeopleProposalView:
+        proposed = service.propose_people(
+            who,
+            ChangeRequest(
+                kind=body.kind,
+                subject=body.user_id,
+                email=body.email,
+                display_name=body.name,
+                add=tuple(body.add),
+                remove=tuple(body.remove),
+            ),
+        )
+        if proposed.run is None:
+            response.status_code = 202  # applied at once: nothing waits
+        return proposed
+
+    @app.get("/v1/people/changes")
+    def people_changes(
+        subject: str | None = Query(default=None, max_length=64),
+        state: str | None = Query(default=None, max_length=32),
+        limit: int = Query(default=50, ge=1, le=100),
+        who: Identity = Depends(identity),
+    ) -> list[PeopleChangeView]:
+        return service.people_changes(who, subject=subject, state=state, limit=limit)
+
+    @app.get("/v1/people/changes/{change_id}")
+    def people_change(change_id: str, who: Identity = Depends(identity)) -> PeopleChangeView:
+        return service.people_change(who, change_id)
 
     @app.get("/v1/approvals")
     def inbox(who: Identity = Depends(identity)) -> list[ApprovalView]:

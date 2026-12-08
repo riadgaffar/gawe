@@ -76,7 +76,7 @@ def unique(prefix: str) -> str:
 
 def invited(engine: Any, tenant: str = TENANT, roles: tuple[str, ...] = ()) -> tuple[str, str]:
     email = f"{unique('p')}@example.test"
-    return email, commands.invite(engine, tenant, email, roles=roles)
+    return email, commands.invite(engine, tenant, email, roles=roles, allow_no_governing_pair=True)
 
 
 def sign_in(engine: Any, sessions: SessionStore, email: str | None, subject: str, **kw: Any) -> Any:
@@ -197,7 +197,9 @@ def test_roles_come_from_the_database(engine: Any, sessions: SessionStore) -> No
     email, user = invited(engine, roles=("legal_reviewer", "case_manager"))
     resolver = DatabaseRoleResolver(engine)
     assert resolver.roles(TENANT, user) == {"legal_reviewer", "case_manager"}
-    commands.change_roles(engine, TENANT, email, add=["admin"], remove=["case_manager"])
+    commands.change_roles(
+        engine, TENANT, email, add=["admin"], remove=["case_manager"], allow_no_governing_pair=True
+    )
     assert resolver.roles(TENANT, user) == {"legal_reviewer", "admin"}
     assert resolver.roles(OTHER_TENANT, user) == frozenset()
 
@@ -240,7 +242,7 @@ def test_an_email_invited_in_another_tenant_is_refused(engine: Any, sessions: Se
 
 def test_a_disabled_invite_is_refused(engine: Any, sessions: SessionStore) -> None:
     email, user = invited(engine)
-    commands.disable(engine, TENANT, email)
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
     refused("not_invited", sign_in, engine, sessions, email, unique("s"))
     assert identities(engine, user) == 0
 
@@ -295,7 +297,7 @@ def test_services_are_found_by_subject_and_client(engine: Any) -> None:
     refused("client", find_service, engine, issuer=ISSUER, subject=subject, client_id="script-2")
     refused("not_a_service", find_service, engine, issuer=ISSUER, subject="nobody", client_id="x")
     assert service_is_active(engine, TENANT, user)
-    commands.disable_user(engine, TENANT, user)
+    commands.disable_user(engine, TENANT, user, allow_no_governing_pair=True)
     refused(
         "not_active", find_service, engine, issuer=ISSUER, subject=subject, client_id="script-1"
     )
@@ -327,29 +329,31 @@ def test_two_services_without_email_in_one_tenant(engine: Any) -> None:
 def test_disable_revokes_sessions_and_enable_restores(engine: Any, sessions: SessionStore) -> None:
     email, user = invited(engine)
     token = sign_in(engine, sessions, email, unique("s")).session_token
-    assert commands.disable(engine, TENANT, email) == 1
+    assert commands.disable(engine, TENANT, email, allow_no_governing_pair=True) == 1
     assert sessions.check(token) is None
-    assert commands.enable(engine, TENANT, email) == "active"
+    assert commands.enable(engine, TENANT, email, allow_no_governing_pair=True) == "active"
     assert sessions.check(token) is None  # revoked sessions stay revoked
 
 
 def test_enable_an_unlinked_person_invites_them_again(engine: Any) -> None:
     email, user = invited(engine)
-    commands.disable(engine, TENANT, email)
-    assert commands.enable(engine, TENANT, email) == "invited"
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
+    assert commands.enable(engine, TENANT, email, allow_no_governing_pair=True) == "invited"
 
 
 def test_invite_refuses_a_linked_person(engine: Any, sessions: SessionStore) -> None:
     email, _ = invited(engine)
     sign_in(engine, sessions, email, unique("s"))
     with pytest.raises(commands.AdminError, match="already linked"):
-        commands.invite(engine, TENANT, email)
+        commands.invite(engine, TENANT, email, allow_no_governing_pair=True)
 
 
 def test_roles_refuse_bad_names(engine: Any) -> None:
     email, _ = invited(engine)
     with pytest.raises(commands.AdminError):
-        commands.change_roles(engine, TENANT, email, add=["Admin; DROP"], remove=[])
+        commands.change_roles(
+            engine, TENANT, email, add=["Admin; DROP"], remove=[], allow_no_governing_pair=True
+        )
 
 
 def test_prune_deletes_only_old_ended_rows(
@@ -378,6 +382,24 @@ def test_the_cli_asks_before_writing(engine: Any) -> None:
     out = io.StringIO()
     code = admin_run(
         ["invite", "--tenant", "store-tests", "--email", email, "--role", "admin", "--yes"],
+        engine=engine,
+        out=out,
+    )
+    # M33: this tenant has no governing pair, so the command says how to go ahead.
+    assert code == 2 and "--allow-no-governing-pair" in out.getvalue()
+    out = io.StringIO()
+    code = admin_run(
+        [
+            "invite",
+            "--tenant",
+            "store-tests",
+            "--email",
+            email,
+            "--role",
+            "admin",
+            "--yes",
+            "--allow-no-governing-pair",
+        ],
         engine=engine,
         out=out,
     )
@@ -503,7 +525,7 @@ def test_a_sign_in_committing_first_is_revoked_by_disable(
     if linked_first:
         sign_in(engine, sessions, email, subject)
     token = sign_in(engine, sessions, email, subject).session_token
-    commands.disable(engine, TENANT, email)
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
     assert sessions.check(token) is None
 
 
@@ -518,7 +540,7 @@ def test_disable_racing_sign_ins_never_leaves_a_working_session(
             lambda n: (
                 _attempt(engine, sessions, email, subject)  # noqa: B023 - race() runs it now
                 if n == 0
-                else commands.disable(engine, TENANT, email)  # noqa: B023 - race() runs it now
+                else commands.disable(engine, TENANT, email, allow_no_governing_pair=True)  # noqa: B023 - race() runs it now
             ),
         )
         signed = results[0]
@@ -573,7 +595,9 @@ def test_the_same_name_writes_nothing(engine: Any, sessions: SessionStore) -> No
 def test_no_usable_name_keeps_the_operators_name(engine: Any, sessions: SessionStore) -> None:
     # The flow passes None both when the claim is absent and when the rule refused it.
     email = f"{unique('p')}@example.test"
-    user = commands.invite(engine, TENANT, email, display_name="Ann (from the operator)")
+    user = commands.invite(
+        engine, TENANT, email, display_name="Ann (from the operator)", allow_no_governing_pair=True
+    )
     subject = unique("s")
     sign_in(engine, sessions, email, subject, name=None)
     sign_in(engine, sessions, email, subject)
@@ -584,7 +608,7 @@ def test_a_disabled_persons_refused_sign_in_leaves_the_name(
     engine: Any, sessions: SessionStore
 ) -> None:
     email, user, subject = linked(engine, sessions, name="Ann Example")
-    commands.disable(engine, TENANT, email)
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
     refused("not_active", sign_in, engine, sessions, email, subject, name="Someone Else")
     assert name_of(engine, user) == "Ann Example"
 
@@ -672,7 +696,7 @@ def test_a_sign_in_committing_first_keeps_its_name_and_loses_its_session_to_disa
 ) -> None:
     email, user, subject = linked(engine, sessions, name="Ann Example")
     token = sign_in(engine, sessions, email, subject, name="Ann Renamed").session_token
-    commands.disable(engine, TENANT, email)
+    commands.disable(engine, TENANT, email, allow_no_governing_pair=True)
     assert sessions.check(token) is None
     assert name_of(engine, user) == "Ann Renamed"
 
@@ -686,11 +710,19 @@ def _attempt_named(engine: Any, sessions: SessionStore, email: str, subject: str
 
 def test_operator_names_follow_the_rule(engine: Any) -> None:
     email = f"{unique('p')}@example.test"
-    user = commands.invite(engine, TENANT, email, display_name="  Ann   Example ")
+    user = commands.invite(
+        engine, TENANT, email, display_name="  Ann   Example ", allow_no_governing_pair=True
+    )
     assert name_of(engine, user) == "Ann Example"
     for bad in ("Ann‮X", "", "a" * 101, "Ann\nExample"):
         with pytest.raises(commands.AdminError, match="that name can't be used"):
-            commands.invite(engine, TENANT, f"{unique('p')}@example.test", display_name=bad)
+            commands.invite(
+                engine,
+                TENANT,
+                f"{unique('p')}@example.test",
+                display_name=bad,
+                allow_no_governing_pair=True,
+            )
         with pytest.raises(commands.AdminError, match="that name can't be used"):
             commands.add_service(
                 engine,

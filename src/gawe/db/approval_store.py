@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from gawe.core.approvals import (
+    SYSTEM_ACTOR,
     ApprovalAlreadyDecidedError,
     ApprovalAlreadyOpenError,
     ApprovalNotFoundError,
@@ -30,7 +31,10 @@ _ONE_OPEN_INDEX = "approvals_one_pending_per_step"
 _COLUMNS = (
     "CAST(a.id AS text) AS approval_id, CAST(s.run_id AS text) AS run_id, s.step_key AS step_id, "
     "a.action_hash, a.approver_role, CAST(a.requested_by AS text) AS requested_by, "
-    "a.requested_at, a.expires_at, CAST(a.decided_by AS text) AS decided_by, a.decision, "
+    "a.requested_at, a.expires_at, "
+    # A system closure has no user (0018): it reads back as the system actor, as in memory.
+    f"CASE WHEN a.closed_by_system THEN '{SYSTEM_ACTOR}' ELSE CAST(a.decided_by AS text) END "
+    "AS decided_by, a.decision, "
     "a.comment, a.decided_at, a.preparation, a.resolved_args"
 )
 _FROM = "FROM approvals a JOIN steps s ON s.id = a.step_id"
@@ -70,7 +74,7 @@ _INSERT = text(
 )
 _DECIDE = text(
     "UPDATE approvals SET decided_by = CAST(:decided_by AS uuid), decision = :decision, "
-    "comment = :comment, decided_at = :decided_at "
+    "comment = :comment, decided_at = :decided_at, closed_by_system = :system "
     "WHERE id = CAST(:id AS uuid) AND decision IS NULL"
 )
 
@@ -207,7 +211,8 @@ class PostgresApprovalStore:
                 _DECIDE,
                 {
                     "id": approval_id,
-                    "decided_by": decided_by,
+                    "decided_by": None if decided_by == SYSTEM_ACTOR else decided_by,
+                    "system": decided_by == SYSTEM_ACTOR,
                     "decision": decision,
                     "comment": comment,
                     "decided_at": decided_at,

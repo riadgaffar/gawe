@@ -51,7 +51,9 @@ def _durable_stores() -> Stores:
     from gawe.db.session import app_database_url, make_engine
 
     url, _ = app_database_url()
-    return postgres_stores(make_engine(url))
+    # M33: the people sweep runs where the API runs people changes: OIDC mode.
+    people = os.environ.get("GAWE_AUTH", "tokens").strip().lower() == "oidc"
+    return postgres_stores(make_engine(url), people=people)
 
 
 def _engine(clock: Callable[[], datetime]) -> tuple[AppBundle, Stores, Engine]:

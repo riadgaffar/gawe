@@ -156,15 +156,25 @@ can't both use port 5432: give one `GAWE_DB_PORT=5433` in its `.env` and run `ma
 4. **Set** `GAWE_AUTH=oidc` and `GAWE_STORE=postgres`, and optionally `GAWE_SESSION_SECONDS`
    (default 3600) and `GAWE_SESSION_IDLE_SECONDS` (default 1800). Set the UI's
    `GAWE_UI_SECURE_COOKIE=1` behind HTTPS.
-5. **Invite people** with the operator commands below.
+5. **Invite the first admin and security approver** with the operator commands below; after
+   that, admins invite people from the People page.
 
 ## Operator commands
 
 They use the database owner's login and ask before writing (`--yes` skips the question).
 
+`invite`, `roles`, `disable` and `enable` refuse to leave the tenant without a governing pair:
+an active `admin` and a different active `security_admin`. A new tenant has no pair yet, so its
+first setup needs `--allow-no-governing-pair`; so does recovery. Each of these commands is
+recorded as a people change, applied by the operator.
+
 ```bash
-python -m gawe.admin invite --tenant acme --email ann@acme.example --role case_manager
+python -m gawe.admin invite --tenant acme --email ann@acme.example --role admin --allow-no-governing-pair
+python -m gawe.admin invite --tenant acme --email bo@acme.example --role security_admin --allow-no-governing-pair
 ```
+
+The pair counts active people only, so every command needs the flag until Ann and Bo have
+signed in. After that, inviting others needs none.
 
 | Command | What it does |
 |---|---|
@@ -177,7 +187,11 @@ python -m gawe.admin invite --tenant acme --email ann@acme.example --role case_m
 | `prune --days 30` | deletes old sign-in requests and ended sessions |
 | `check` | lists rows that break the identity rules |
 
-Invites and roles change only through these commands until M33.
+Once a tenant has its pair, people are changed through the API and the People page instead
+(M33, [Changing people](api.md#changing-people-m33)): an admin proposes, and anything that adds
+access waits for a different security approver. The commands stay for first setup and recovery.
+They take the same tenant lock and keep the same pair, and each is recorded as a people change
+with `source` `operator`, which the People page lists.
 
 ## Scripts
 
@@ -229,7 +243,7 @@ Use the link:
 
 ## Disabling someone
 
-Disable people **in GAWE** (`python -m gawe.admin disable`). That is the guarantee: their next
+Disable people **in GAWE**: on the People page, or with `python -m gawe.admin disable`. That is the guarantee: their next
 request is refused and open streams end within 6 seconds.
 
 Disabling them only at the provider depends on the provider. Their GAWE session still works until
@@ -268,7 +282,8 @@ shows the email or user id beside it, so a misleading name can be seen through
 
 ## Limits
 
-- One provider per tenant; invites and roles by operator command only (until M33).
+- One provider per tenant. People are disabled, never deleted; scripts and links by subject stay
+  operator commands.
 - Sign-out ends the GAWE session, not the provider's; the page links to the provider's sign-out
   when it publishes one.
 - Revoked streams may send events for up to 6 seconds, expired ones for about a second; the idle

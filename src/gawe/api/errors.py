@@ -53,3 +53,27 @@ class TooManyRequestsError(ApiError):
     def __init__(self, message: str, retry_after: int) -> None:
         super().__init__(message)
         self.retry_after = retry_after
+
+
+class PeopleRefusedError(ApiError):
+    """M33: a people change refused, answered with its code and nothing else (never an email or
+    a name). `invite_pending` and `person_changed` are conflicts with what is already there;
+    every other code is a request that can't be made as it stands."""
+
+    CONFLICTS = frozenset({"invite_pending", "person_changed"})
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.status = 409 if code in self.CONFLICTS else 422
+
+
+class PeopleUnavailableError(ApiError):
+    """M33 D9: people are changed through the API in OIDC mode only. Every people route gives
+    this one answer in token mode."""
+
+    status = 404
+    code = "people_need_oidc"
+
+    def __init__(self) -> None:
+        super().__init__("people are managed through the API only in OIDC mode")

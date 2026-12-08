@@ -11,14 +11,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from gawe.api import settings_runs
+from gawe.api import people_runs, settings_runs
 from gawe.api.background import Background
+from gawe.api.people_runs import PeopleRuns
 from gawe.api.record_evidence import RecordPresenter
 from gawe.api.service import ApiService, Limits
 from gawe.api.settings_runs import SettingsChanges
 from gawe.api.undo import UndoRuns
+from gawe.auth.people_changes import known_roles
 from gawe.connectors.credentials import is_read_scope
 from gawe.core.anchor import Anchorer, AnchorSink
 from gawe.core.approvals import (
@@ -73,10 +75,14 @@ from gawe.llm.planner import Planner
 from gawe.llm.provider import LLMProvider
 from gawe.llm.reader import Reader, ReaderProfile
 from gawe.maintenance.expiry import GrantExpiryJobs
+from gawe.maintenance.people import PeopleChangeJobs
 from gawe.maintenance.readback import ReadbackJobs
 from gawe.maintenance.review import DailyReviewJobs, SampleCandidate
 from gawe.maintenance.runner import MaintenanceRunner
 from gawe.maintenance.settings import MaintenanceSettings
+
+if TYPE_CHECKING:
+    from gawe.db.people_changes_store import PostgresPeopleChanges
 
 log = logging.getLogger("gawe.api")
 
@@ -365,6 +371,8 @@ class Stores:
     settings: SettingsVersionStore = field(default_factory=InMemorySettingsVersionStore)
     # M37: every eligible attempt to start a run from a source's document (D10).
     attempts: AttemptStore = field(default_factory=InMemoryAttemptStore)
+    # M33: governed people changes. Postgres in OIDC mode only (D9); None turns them off.
+    people: "PostgresPeopleChanges | None" = None
 
 
 def memory_stores() -> Stores:
@@ -388,14 +396,16 @@ def memory_stores() -> Stores:
     )
 
 
-def postgres_stores(engine: Any) -> Stores:
-    """Every call commits on its own, which the executor's crash-recovery relies on."""
+def postgres_stores(engine: Any, *, people: bool = False) -> Stores:
+    """Every call commits on its own, which the executor's crash-recovery relies on. `people`
+    turns on governed people changes (M33), for OIDC mode."""
     from gawe.db.approval_store import PostgresApprovalStore
     from gawe.db.attempt_store import PostgresAttemptStore
     from gawe.db.audit_store import PostgresAuditStore
     from gawe.db.execution_store import PostgresExecutionStore
     from gawe.db.history_store import PostgresHistoryReader, PostgresSubjectLocks
     from gawe.db.maintenance_store import PostgresMaintenanceStore
+    from gawe.db.people_changes_store import PostgresPeopleChanges
     from gawe.db.review_store import PostgresReviewStore
     from gawe.db.run_store import PostgresRunStore
     from gawe.db.settings_store import PostgresSettingsVersionStore
@@ -415,6 +425,7 @@ def postgres_stores(engine: Any) -> Stores:
         undo=PostgresUndoStore(engine),
         settings=PostgresSettingsVersionStore(engine),
         attempts=PostgresAttemptStore(engine),
+        people=PostgresPeopleChanges(engine) if people else None,
     )
 
 
@@ -436,6 +447,9 @@ class Engine:
     undo: UndoRuns
     # M30: the app's settings changes, when it has settings.
     settings: SettingsChanges | None = None
+    # M33: governed people changes and their sweep, when the stores have them.
+    people: PeopleRuns | None = None
+    people_jobs: PeopleChangeJobs | None = None
 
 
 def with_settings_tool(bundle: AppBundle, changes: SettingsChanges) -> AppBundle:
@@ -456,20 +470,47 @@ def with_settings_tool(bundle: AppBundle, changes: SettingsChanges) -> AppBundle
     )
 
 
-def builtin_rules(app_rules: Sequence[Rule]) -> tuple[Rule, ...]:
-    """M30: the engine's own rules, loaded with every app's. An app rule that could apply to the
-    settings tool with any effect but deny is refused: no app's file can allow a settings change
-    or send it to another role."""
-    rules = load_rules(settings_runs.BUILTIN_RULES, manifests=[settings_runs.MANIFEST])
-    ids = {r.id for r in rules}
+def with_people_tool(bundle: AppBundle, people: PeopleRuns) -> AppBundle:
+    """M33: the trusted-only people tool, with its preparer, read-back, guarantees and
+    credential, so the same startup checks cover it."""
+    key = (people_runs.TOOL, people_runs.VERSION)
+    if any(m.name == people_runs.TOOL for m in bundle.manifests) or key in bundle.preparers:
+        raise ValueError(f"{people_runs.TOOL} is the engine's own tool; an app can't register it")
+    return replace(
+        bundle,
+        manifests=(*bundle.manifests, people_runs.MANIFEST),
+        tools={**bundle.tools, people_runs.TOOL: people.tool()},
+        preparers={**bundle.preparers, key: people.preparer()},
+        readbacks={**bundle.readbacks, key: people.readback()},
+        guarantees={**bundle.guarantees, key: people_runs.GUARANTEES},
+        tool_scopes={**bundle.tool_scopes, people_runs.TOOL: frozenset({people_runs.SCOPE})},
+        write_scopes={**bundle.write_scopes, people_runs.WRITE: people_runs.SCOPE},
+    )
+
+
+def builtin_rules(
+    app_rules: Sequence[Rule], *, settings: bool = True, people: bool = False
+) -> tuple[Rule, ...]:
+    """M30, M33: the engine's own rules for the engine's own tools that are on, loaded with every
+    app's. An app rule that could apply to one of those tools with any effect but deny is
+    refused: no app's file can allow a settings or people change or send it to another role."""
+    manifests = [
+        m for on, m in ((settings, settings_runs.MANIFEST), (people, people_runs.MANIFEST)) if on
+    ]
+    every = load_rules(
+        settings_runs.BUILTIN_RULES, manifests=[settings_runs.MANIFEST, people_runs.MANIFEST]
+    )
+    rules = tuple(r for r in every if any(rule_selects(r, m) for m in manifests))
+    ids = {r.id for r in every}
     for rule in app_rules:
         if rule.id in ids:
             raise ValueError(f"rule id {rule.id!r} is the engine's own")
-        if rule_selects(rule, settings_runs.MANIFEST) and rule.effect != "deny":
-            raise ValueError(
-                f"rule {rule.id!r} could {rule.effect} {settings_runs.TOOL}; only the engine's "
-                "own rule decides a settings change"
-            )
+        for manifest in manifests:
+            if rule_selects(rule, manifest) and rule.effect != "deny":
+                raise ValueError(
+                    f"rule {rule.id!r} could {rule.effect} {manifest.name}; only the engine's "
+                    "own rule decides it"
+                )
     return rules
 
 
@@ -526,6 +567,11 @@ def build_engine(
             runs=stores.runs,
         )
         bundle = with_settings_tool(bundle, changes)
+    audit = AuditLog(stores.audit, clock=clock)
+    people: PeopleRuns | None = None
+    if stores.people is not None:
+        people = PeopleRuns(stores.people, stores.steps, audit, clock)
+        bundle = with_people_tool(bundle, people)
     settings = maintenance or MaintenanceSettings()
     registry = ToolRegistry()
     for manifest in bundle.manifests:
@@ -535,12 +581,22 @@ def build_engine(
         raise ValueError(f"no implementation for tools: {sorted(missing)}")
 
     rules = load_app_rules(bundle)
-    if changes is not None:
-        rules = (*rules, *builtin_rules(rules))
+    if changes is not None or people is not None:
+        rules = (
+            *rules,
+            *builtin_rules(rules, settings=changes is not None, people=people is not None),
+        )
+    if people is not None:
+        _write_grantable_roles(bundle, rules, people)
     telemetry = telemetry or NoopTelemetry()
-    audit = AuditLog(stores.audit, clock=clock)
     anchorer = Anchorer(audit, anchor_sinks, telemetry=telemetry, clock=clock)
-    approvals = ApprovalService(stores.approvals, signer, audit, clock=clock)
+    approvals = ApprovalService(
+        stores.approvals,
+        signer,
+        audit,
+        clock=clock,
+        subjects=[people.subject_of] if people is not None else (),
+    )
     verification = VerificationResolver(
         jobs=stores.maintenance,
         steps=stores.steps,
@@ -604,6 +660,8 @@ def build_engine(
             handler.finished(run)
         if changes is not None:
             changes.finished(run)
+        if people is not None:
+            people.finished(run)
         if anchor_sinks:
             anchorer.anchor_run(run)
 
@@ -635,14 +693,30 @@ def build_engine(
         ),
         source_arguments=bundle.source_arguments,
         source_mismatch_code=bundle.source_mismatch_code,
-        trusted_plans={settings_runs.PROFILE: changes.plan_for} if changes is not None else None,
+        trusted_plans={
+            **({settings_runs.PROFILE: changes.plan_for} if changes is not None else {}),
+            **({people_runs.PROFILE: people.plan_for} if people is not None else {}),
+        },
     )
     undo = UndoRuns(verification, orchestrator, stores.locks, telemetry)
     undo_handlers.append(undo)
+    people_jobs = (
+        PeopleChangeJobs(
+            people,
+            stores.maintenance,
+            stores.runs,
+            continuation or orchestrator.advance,
+            clock=clock,
+            interval=settings.interval,
+        )
+        if people is not None
+        else None
+    )
     runner = MaintenanceRunner(
         store=stores.maintenance,
         handlers=[
             *([undo] if bundle.undoable else []),
+            *([people_jobs] if people_jobs is not None else []),
             ReadbackJobs(verification, continuation or orchestrator.advance),
             *(
                 [
@@ -684,8 +758,32 @@ def build_engine(
         retry_after=settings.interval,
     )
     return Engine(
-        registry, audit, anchorer, approvals, verification, orchestrator, runner, undo, changes
+        registry,
+        audit,
+        anchorer,
+        approvals,
+        verification,
+        orchestrator,
+        runner,
+        undo,
+        changes,
+        people,
+        people_jobs,
     )
+
+
+def _write_grantable_roles(bundle: AppBundle, rules: Sequence[Rule], people: PeopleRuns) -> None:
+    """M33 D4: the roles something checks, written for every tenant at startup. A role the
+    rules no longer use stops being grantable on the next start; people keep it until removed.
+    D8: where each is checked, for the proposal preview."""
+    roles = known_roles(
+        (r.approver_role for r in rules),
+        (role for m in bundle.manifests for role in m.required_roles),
+        bundle.prepare_only.values(),
+    )
+    for tenant_id in people.store.tenant_ids():
+        people.store.set_grantable_roles(tenant_id, roles)
+    people.uses = people_runs.role_uses(rules, bundle.manifests, bundle.prepare_only)
 
 
 def assemble(
@@ -737,6 +835,8 @@ def assemble(
         profiles=bundle.profiles,
         undo=engine.undo,
         settings=engine.settings,
+        people=engine.people,
+        people_jobs=engine.people_jobs,
         record_presenter=RecordPresenter(engine.registry, bundle.refusal_observers, stores.undo),
         limits=limits,
         anchorer=engine.anchorer,

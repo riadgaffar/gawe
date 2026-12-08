@@ -12,6 +12,10 @@
 They use the owner's database login (GAWE_DATABASE_URL, or GAWE_DB_* as for migrations). Each
 command that writes prints the database and tenant it will change and asks first; `--yes` skips
 the question.
+
+invite, roles, disable and enable are recorded as people changes (M33) and refuse to leave the
+tenant without a governing pair, an active admin and a different active security_admin.
+`--allow-no-governing-pair` lets them, for a tenant's first setup and for recovery.
 """
 
 import argparse
@@ -54,11 +58,18 @@ def _parser() -> argparse.ArgumentParser:
     link = person("link", "link a person to a provider account by its user ID")
     link.add_argument("--issuer", required=True)
     link.add_argument("--subject", required=True)
-    person("disable", "disable a person and revoke their sessions")
-    person("enable", "enable a person again")
+    disable = person("disable", "disable a person and revoke their sessions")
+    enable = person("enable", "enable a person again")
     roles = person("roles", "show, add or remove a person's roles")
     roles.add_argument("--add", action="append", default=[])
     roles.add_argument("--remove", action="append", default=[])
+    for cmd in (invite, disable, enable, roles):
+        cmd.add_argument(
+            "--allow-no-governing-pair",
+            action="store_true",
+            help="allow leaving the tenant without an active admin and a different active "
+            "security_admin (first setup, recovery)",
+        )
     sessions = sub.add_parser("sessions", help="list a person's open sessions")
     sessions.add_argument("--tenant", required=True)
     sessions.add_argument("--email", required=True)
@@ -122,21 +133,35 @@ def _dispatch(engine: Engine, args: argparse.Namespace, out: TextIO) -> int:
         command(engine, args.tenant, args.since, out)
     elif c == "invite":
         user = commands.invite(
-            engine, args.tenant, args.email, roles=args.role, display_name=args.name
+            engine,
+            args.tenant,
+            args.email,
+            roles=args.role,
+            display_name=args.name,
+            allow_no_governing_pair=args.allow_no_governing_pair,
         )
         print(f"invited {args.email} (user {user})", file=out)
     elif c == "link":
         commands.link(engine, args.tenant, args.email, issuer=args.issuer, subject=args.subject)
         print(f"linked {args.email}", file=out)
     elif c == "disable":
-        revoked = commands.disable(engine, args.tenant, args.email)
+        revoked = commands.disable(
+            engine, args.tenant, args.email, allow_no_governing_pair=args.allow_no_governing_pair
+        )
         print(f"disabled {args.email}; {revoked} session(s) revoked", file=out)
     elif c == "enable":
-        status = commands.enable(engine, args.tenant, args.email)
+        status = commands.enable(
+            engine, args.tenant, args.email, allow_no_governing_pair=args.allow_no_governing_pair
+        )
         print(f"{args.email} is now {status}", file=out)
     elif c == "roles":
         roles = commands.change_roles(
-            engine, args.tenant, args.email, add=args.add, remove=args.remove
+            engine,
+            args.tenant,
+            args.email,
+            add=args.add,
+            remove=args.remove,
+            allow_no_governing_pair=args.allow_no_governing_pair,
         )
         print(f"{args.email}: {', '.join(roles) or '(no roles)'}", file=out)
     elif c == "add-service":

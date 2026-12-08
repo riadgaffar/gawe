@@ -437,3 +437,62 @@ class ProposalView(View):
     dry_run: dict[str, Any] | None = None
     run_id: str | None = None
     run_status: str | None = None
+
+
+class MemberView(View):
+    """A person in the tenant, for those who manage people (M33 D8). Services aren't listed."""
+
+    user_id: str
+    email: str | None
+    name: str | None
+    status: str  # invited | active | disabled
+    linked: bool  # has signed in with a provider
+    roles: tuple[str, ...]
+    revision: int
+
+
+class PeopleChangeView(View):
+    """One recorded change to a person (M33 D7)."""
+
+    change_id: str
+    kind: str
+    subject: str | None  # null until a new invite is applied
+    email: str | None
+    name: str | None
+    roles_added: tuple[str, ...]
+    roles_removed: tuple[str, ...]
+    needs_approval: bool
+    base_revision: int | None
+    proposed_by: str | None
+    source: str  # api | operator
+    run_id: str | None
+    approval_id: str | None
+    state: str
+    code: str | None
+    created_at: datetime
+    settled_at: datetime | None
+
+
+class RoleUseView(View):
+    """What a role lets its holder do, by the rules and tools loaded now."""
+
+    role: str
+    approves: tuple[dict[str, str], ...] = ()  # {"rule_id", "reason"}
+    requires: tuple[str, ...] = ()  # tools that need the role
+    marks_done: tuple[str, ...] = ()  # prepare-only tools the role marks done
+
+
+class PeoplePreviewView(View):
+    roles_before: tuple[str, ...]
+    roles_after: tuple[str, ...]
+    added_roles: tuple[RoleUseView, ...]
+    reads_every_run: bool
+
+
+class PeopleProposalView(View):
+    """The answer to a proposal: the change, its preview and, if it waits for approval, its
+    run."""
+
+    change: PeopleChangeView
+    preview: PeoplePreviewView
+    run: RunView | None = None

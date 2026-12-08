@@ -6,3 +6,8 @@ rules:
     approver_role: security_admin
     reason: A change to the company's settings needs a security approver
     when: {tool: gawe.settings.apply}
+  - id: gawe-people-change-needs-security
+    effect: needs_approval
+    approver_role: security_admin
+    reason: A change that gives someone access needs a security approver
+    when: {tool: gawe.people.apply}

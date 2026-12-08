@@ -306,6 +306,7 @@ class ApprovalService:
         *,
         clock: Callable[[], datetime] = _utc_now,
         default_ttl: timedelta = DEFAULT_TTL,
+        subjects: Sequence[Callable[[ApprovalRecord], str | None]] = (),
     ) -> None:
         if default_ttl <= timedelta(0):
             raise ValueError("default_ttl must be positive")
@@ -314,6 +315,18 @@ class ApprovalService:
         self._audit = audit
         self._clock = clock
         self._default_ttl = default_ttl
+        # M33 D3: who an approval would change (a people change's subject). They can't decide it.
+        self._subjects = list(subjects)
+
+    def add_subjects(self, subjects: Callable[[ApprovalRecord], str | None]) -> None:
+        self._subjects.append(subjects)
+
+    def subject_of(self, record: ApprovalRecord) -> str | None:
+        for find in self._subjects:
+            subject = find(record)
+            if subject is not None:
+                return subject
+        return None
 
     def request(
         self,
@@ -394,6 +407,11 @@ class ApprovalService:
             reason, refusal = (
                 "self_approval",
                 SeparationOfDutiesError("the requester cannot decide their own approval"),
+            )
+        elif self._subjects and decider.user_id == self.subject_of(record):
+            reason, refusal = (
+                "self_approval",
+                SeparationOfDutiesError("nobody decides a change to their own access"),
             )
         elif record.approver_role not in decider.roles:
             reason, refusal = (

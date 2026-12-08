@@ -70,6 +70,11 @@ PEOPLE_ONLY = {
     ("POST", "/v1/settings/proposals"),
     ("GET", "/v1/settings/proposals/{version}"),
     ("GET", "/v1/people"),  # M36 D5: names are for people's screens; a script gets ids
+    # M33: managing people is for admins and security admins, never a script.
+    ("GET", "/v1/people/members"),
+    ("POST", "/v1/people/changes"),
+    ("GET", "/v1/people/changes"),
+    ("GET", "/v1/people/changes/{change_id}"),
 }
 
 

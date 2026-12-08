@@ -2,6 +2,7 @@
 // Every mutation goes through here. The UI relays what the user chose; the API decides.
 import { revalidatePath } from "next/cache";
 import { fieldsFor, problemText, readForm } from "@/lib/settings-view";
+import { canProposePeople, kindText, previewLines, readPeopleForm, refusalText } from "@/lib/people-view";
 import { documentRefusal } from "@/lib/document-view";
 import { undoReason } from "@/lib/undo-view";
 import { cookies } from "next/headers";
@@ -24,7 +25,14 @@ import {
   setToken,
 } from "@/lib/session";
 
-export type ActionState = { error?: string; ok?: string; problems?: string[]; link?: string } | null;
+// `lines`: what a successful proposal means, for the person who made it (M33's preview).
+export type ActionState = {
+  error?: string;
+  ok?: string;
+  problems?: string[];
+  link?: string;
+  lines?: string[];
+} | null;
 
 const MAX_UPLOAD_BYTES = 1_000_000;
 
@@ -274,3 +282,35 @@ export async function proposeSettings(_prev: ActionState, form: FormData): Promi
   }
 }
 
+
+// M33: an admin proposes a change to a person, or invites one. The form names the kind, the
+// person (by user id) or the email, and the roles; the API checks all of it against the company
+// as it is now, records the change, and either applies it at once (a removal, disabling) or starts
+// the run a security approver decides.
+export async function proposePeople(_prev: ActionState, form: FormData): Promise<ActionState> {
+  const { client, me } = await requireSession();
+  if (!canProposePeople(me.roles)) return { error: "Only an admin can propose a change to people." };
+  const read = readPeopleForm(
+    (name) => text(form, name),
+    (name) => form.getAll(name).filter((v): v is string => typeof v === "string"),
+  );
+  if (!read.input) return { error: "The change needs fixing.", problems: read.errors };
+  try {
+    const proposed = await client.proposePeople(read.input);
+    revalidatePath("/people");
+    const what = kindText(read.input.kind);
+    return proposed.run
+      ? {
+          ok: `${what}: proposed. It applies once a security approver approves it.`,
+          lines: previewLines(proposed.preview),
+          link: `/runs/${encodeURIComponent(proposed.run.run_id)}`,
+        }
+      : { ok: `${what}: applied.`, lines: previewLines(proposed.preview) };
+  } catch (error) {
+    // A people refusal carries only its code (no email, no name); the words are the UI's.
+    const refused =
+      error instanceof ApiError &&
+      (error.status === 409 || error.status === 422 || error.code === "people_need_oidc");
+    return refused ? { error: refusalText(error.code) } : fail(error);
+  }
+}

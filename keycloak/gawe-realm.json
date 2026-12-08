@@ -155,6 +155,25 @@
       ]
     },
     {
+      "id": "0d91ee95-b9f1-44a3-9b0d-991d464469f0",
+      "username": "carol",
+      "enabled": true,
+      "email": "carol@dev.test",
+      "emailVerified": true,
+      "firstName": "Carol",
+      "lastName": "Invitee",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "ESo6djtlJ6DNGb7j9yAgHpMA",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-gawe"
+      ]
+    },
+    {
       "id": "559acd99-1718-4f6b-81fe-8ef44eca86a8",
       "username": "service-account-gawe-live-admin",
       "enabled": true,

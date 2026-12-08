@@ -176,7 +176,8 @@ def create_app_from_env() -> Any:
                 "GAWE_APP_DB_PASSWORD so it uses the limited gawe_app role"
             )
         engine = make_engine(url)
-        stores = postgres_stores(engine)
+        # M33: governed people changes exist in OIDC mode only (D9).
+        stores = postgres_stores(engine, people=auth_kind == "oidc")
     else:
         raise ConfigError("GAWE_STORE must be 'memory' or 'postgres'")
 
