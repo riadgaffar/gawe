@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
       - name: Build versioned research context
         run: python3 research/build_research.py
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _research_site
 
@@ -36,7 +36,7 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
       - name: Deploy research endpoint
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
