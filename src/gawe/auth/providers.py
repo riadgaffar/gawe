@@ -13,8 +13,16 @@
         "trusted_audiences": [],                  # extra ID-token audiences; normally none
         "machine_profile": "keycloak",            # rfc9068 | keycloak | entra | okta | null
         "api_audience": "gawe-api",               # needed with a machine profile
-        "token_auth": "client_secret_basic"       # or client_secret_post
+        "token_auth": "client_secret_basic",      # or client_secret_post
+        "refused_return_uri": null                # optional, see below
     }]}
+
+`refused_return_uri` opts the provider in to signing out people GAWE refuses after the provider
+signed them in (not invited, disabled, an unverified email, linked elsewhere). GAWE then sends
+their browser to the provider's sign-out page, which ends the provider's session and sends them
+back to this address (the UI's `/login/refused`). It must be registered at the provider as a
+post-logout redirect. Leave it out for a company provider whose session covers other apps:
+signing out there signs the person out of those too (design D8).
 
 Refused at startup: unknown keys; two providers sharing a name, issuer, callback address or
 tenant; a callback whose last path segment isn't the provider's name; a secret variable that is
@@ -57,6 +65,7 @@ _KEYS = {
     "machine_profile",
     "api_audience",
     "token_auth",
+    "refused_return_uri",
 }
 _REQUIRED = ("name", "display_name", "issuer", "client_id", "client_secret_env", "redirect_uri")
 
@@ -74,6 +83,7 @@ class ProviderConfig:
     machine_profile: MachineProfile | None = None
     api_audience: str | None = None
     token_auth: str = "client_secret_basic"
+    refused_return_uri: str | None = None
 
 
 @dataclass(frozen=True)
@@ -145,6 +155,11 @@ def _one(item: Any, env: Mapping[str, str]) -> ProviderConfig:
     token_auth = item.get("token_auth", "client_secret_basic")
     if token_auth not in TOKEN_AUTH:
         raise ProviderError(f"{where}: token_auth must be one of {', '.join(TOKEN_AUTH)}")
+    refused_return = item.get("refused_return_uri")
+    if refused_return is not None:
+        refused_return = check_url(
+            _text(item, "refused_return_uri", 2048), f"{where}: refused_return_uri"
+        )
     return ProviderConfig(
         name=name,
         display_name=_text(item, "display_name", 80),
@@ -157,6 +172,7 @@ def _one(item: Any, env: Mapping[str, str]) -> ProviderConfig:
         machine_profile=profile,
         api_audience=api_audience,
         token_auth=token_auth,
+        refused_return_uri=refused_return,
     )
 
 

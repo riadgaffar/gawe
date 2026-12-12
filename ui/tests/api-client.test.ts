@@ -142,6 +142,20 @@ test("finishing a sign-in sends no token and the provider from the path", async 
   });
 });
 
+test("a refused finish keeps the provider's sign-out address, and only text", async () => {
+  const refuse = (signout_url: unknown) =>
+    createAuthClient({
+      baseUrl: "http://a",
+      fetchImpl: fake(401, { error: { code: "sign_in_refused", message: "m", signout_url } }),
+    }).finish({ provider: "acme", code: "c", state: "s" });
+  await assert.rejects(refuse("https://idp/logout?x=1"), (e: ApiError) => {
+    assert.equal(e.status, 401);
+    assert.equal(e.signoutUrl, "https://idp/logout?x=1");
+    return true;
+  });
+  await assert.rejects(refuse({ url: "https://idp" }), (e: ApiError) => e.signoutUrl === null);
+});
+
 test("sign-out sends the token it ends and accepts token mode's 404", async () => {
   const seen: { url?: string; init?: RequestInit } = {};
   await createAuthClient({ baseUrl: "http://a", fetchImpl: fake(200, "", seen) }).signOut("gs_t");

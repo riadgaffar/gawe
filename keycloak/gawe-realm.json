@@ -27,7 +27,7 @@
       "protocol": "openid-connect",
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "-"
+        "post.logout.redirect.uris": "http://localhost:3000/login/refused"
       },
       "protocolMappers": [
         {

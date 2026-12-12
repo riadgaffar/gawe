@@ -93,6 +93,11 @@ export function loginNotice(params: { error?: string; signed_out?: string }): st
       return "The sign-in took too long, or started in another browser. Try again.";
     case "refused":
       return "That account can't sign in to GAWE. Ask an administrator for an invitation.";
+    case "refused_signed_out":
+      return (
+        "That account can't sign in to GAWE. Ask an administrator for an invitation. " +
+        "You were also signed out of the sign-in provider, so you can sign in as someone else."
+      );
     case "unreachable":
       return "Cannot reach the GAWE API. Try again shortly.";
     default:
@@ -109,7 +114,8 @@ export function providerSignOuts(
   return providers.map((p) => ({ name: p.name, display_name: p.display_name, href: webAddress(p.signout_url) }));
 }
 
-function webAddress(value: string | null | undefined): string | null {
+/** An http(s) address as text, or null for anything else. */
+export function webAddress(value: string | null | undefined): string | null {
   if (!value) return null;
   try {
     const url = new URL(value);

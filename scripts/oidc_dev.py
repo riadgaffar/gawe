@@ -2,7 +2,7 @@
 
 1. Starts Keycloak (`docker compose --profile oidc up -d keycloak`) and waits for the realm.
 2. Checks the database it will change: the one `GAWE_DATABASE_URL` (or `GAWE_DB_*`) names. It
-   prints which one, needs migration 0014, and asks first (`--yes` skips the question). It
+   prints which one, needs the latest migration, and asks first (`--yes` skips the question). It
    doesn't check that the database is local: point it only at a development database. It never
    migrates anything itself.
 3. Writes the provider file to .oidc-dev/providers.json (ignored by git).
@@ -39,6 +39,7 @@ REALM_FILE = ROOT / "keycloak" / "gawe-realm.json"
 OUT_DIR = ROOT / ".oidc-dev"
 ISSUER = "http://localhost:8080/realms/gawe"
 CALLBACK = "http://localhost:3000/auth/callback/keycloak"
+REFUSED = "http://localhost:3000/login/refused"  # the realm's post-logout redirect for gawe-ui
 SECRET_ENV = "GAWE_OIDC_KEYCLOAK_SECRET"
 PEOPLE = (
     ("alice@dev.test", ("case_manager", "admin")),
@@ -84,13 +85,32 @@ def service_subject(client: str, secret: str) -> str:
     return str(claims["sub"])
 
 
+def latest_migration() -> str:
+    """The newest migration in this checkout: the people commands need all of them."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    head = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini"))).get_current_head()
+    assert head is not None
+    return head
+
+
 def check_target(engine: Any, tenant: str, yes: bool) -> str:
     url = engine.url
     print(f"database {url.database} on {url.host}:{url.port}, tenant {tenant}")
+    head = latest_migration()
     with engine.connect() as conn:
-        has_identity = conn.execute(text("SELECT to_regclass('user_identities')")).scalar()
-        if has_identity is None:
-            raise SystemExit("this database has no migration 0014 yet; run `make migrate` first")
+        has_version = conn.execute(text("SELECT to_regclass('alembic_version')")).scalar()
+        current = (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
+            if has_version is not None
+            else None
+        )
+        if current != head:
+            raise SystemExit(
+                f"this database is at migration {current or 'none'}, not {head}; "
+                "run `make migrate` first"
+            )
         tenant_id = commands.resolve_tenant(conn, tenant)
     if not yes:
         print("Invite the realm's people and register its scripts here? [y/N] ", end="", flush=True)
@@ -155,6 +175,8 @@ def main(argv: list[str]) -> int:
         "tenant_id": tenant_id,
         "machine_profile": "keycloak",
         "api_audience": "gawe-api",
+        # A refused person is signed out of this Keycloak too: it holds no other apps (D8).
+        "refused_return_uri": REFUSED,
     }
     providers.write_text(json.dumps({"providers": [provider]}, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {providers.relative_to(ROOT)}")

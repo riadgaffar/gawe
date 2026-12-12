@@ -41,7 +41,7 @@ machine-token profiles are in [oidc.md](oidc.md).
 |---|---|
 | `GET /v1/auth/providers` | the providers to offer, `[{name, display_name, signout_url}]`; `signout_url` is the provider's own sign-out page (its `end_session_endpoint` with `client_id`), or `null` if it publishes none, or one that isn't https (or http to this machine); `404` in token mode, which is how the UI tells the modes apart |
 | `POST /v1/auth/oidc/start` | `{provider}`; returns `{authorization_url, state, expires_at}`. The request is stored for ten minutes, bound to that provider; `404` for an unknown provider |
-| `POST /v1/auth/oidc/finish` | `{provider, code, state, iss?}` from the provider's redirect; returns `{session_token, expires_at}`. Any refusal is `401 sign_in_refused`, with the reason only in the server's log. The request is used once, `iss` is checked (RFC 9207), and failures count toward the failed sign-in limit |
+| `POST /v1/auth/oidc/finish` | `{provider, code, state, iss?}` from the provider's redirect; returns `{session_token, expires_at}`. Any refusal is `401 sign_in_refused`, with the reason only in the server's log. When the provider signed the person in but GAWE refused them, and the provider file sets `refused_return_uri`, the error also carries `signout_url`: the provider's sign-out address for that person, which the UI sends the browser to ([oidc.md](oidc.md#refused-sign-ins)). The request is used once, `iss` is checked (RFC 9207), and failures count toward the failed sign-in limit |
 | `POST /v1/auth/signout` | ends the session in the Bearer header; always `204`. It doesn't sign the person out of their provider; the UI then links to the provider's `signout_url` |
 
 An open event stream checks its caller every 5 seconds. It ends with `event: end` and

@@ -43,13 +43,35 @@ REQUEST_LIFETIME = timedelta(minutes=10)
 SCOPE = "openid email profile"
 
 
+def refused_signout_url(provider: Provider, id_token: str) -> str | None:
+    """OIDC RP-Initiated Logout for a person GAWE refused, or None unless the provider opted in
+    and publishes a sign-out endpoint. `id_token_hint` is the ID token GAWE just checked, so the
+    provider ends that session without asking; it is the refused person's own token, sent back
+    to the provider that issued it."""
+    endpoint = provider.metadata.end_session_endpoint
+    back = provider.config.refused_return_uri
+    if endpoint is None or back is None:
+        return None
+    query = urlencode(
+        {
+            "id_token_hint": id_token,
+            "client_id": provider.config.client_id,
+            "post_logout_redirect_uri": back,
+        }
+    )
+    return f"{endpoint}{'&' if '?' in endpoint else '?'}{query}"
+
+
 class SignInFailed(Exception):
     """The sign-in can't finish. `code` is one of a fixed set, for logs; callers see only that
-    the sign-in was refused."""
+    the sign-in was refused. `signout_url` is set only when the provider signed the person in,
+    GAWE refused them, and the provider opted in (`refused_return_uri`): the browser goes there
+    to end the provider's session, so the next sign-in asks for a password again."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, signout_url: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.signout_url = signout_url
 
 
 @dataclass(frozen=True)
@@ -176,7 +198,7 @@ class SignInFlow:
         try:
             return self._finish(name, code=code, state=state, iss=iss)
         except SignInFailed as exc:
-            log.info("sign-in refused: %s", exc.code)
+            log.warning("sign-in refused: %s", exc.code)  # INFO never reaches the API's log
             raise
 
     def _finish(self, name: str, *, code: str, state: str, iss: str | None) -> SignedIn:
@@ -234,7 +256,7 @@ class SignInFlow:
                 name=claims.name,
             )
         except SignInRefused as exc:
-            raise SignInFailed(exc.code) from None
+            raise SignInFailed(exc.code, refused_signout_url(provider, id_token)) from None
 
     def _use_once(self, name: str, state: str) -> _Request | None:
         with self._engine.begin() as conn:

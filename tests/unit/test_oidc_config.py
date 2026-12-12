@@ -58,6 +58,12 @@ def test_a_valid_file() -> None:
     assert two.machine_profile is MachineProfile.OKTA
 
 
+def test_signing_refused_people_out_is_off_unless_the_file_opts_in() -> None:
+    (off, on) = parse(entry(), second(refused_return_uri="https://gawe.example.test/login/refused"))
+    assert off.refused_return_uri is None
+    assert on.refused_return_uri == "https://gawe.example.test/login/refused"
+
+
 def test_the_secret_is_never_in_the_repr() -> None:
     (one,) = parse(entry())
     assert "s3cret-value" not in repr(one) and "s3cret-value" not in str(one)
@@ -80,6 +86,8 @@ def test_the_secret_is_never_in_the_repr() -> None:
         ([entry(api_audience="gawe-api")], "needs a machine_profile"),
         ([entry(token_auth="private_key_jwt")], "token_auth"),
         ([entry(trusted_audiences="gawe-api")], "trusted_audiences"),
+        ([entry(refused_return_uri="http://gawe.example.test/login/refused")], "https"),
+        ([entry(refused_return_uri="")], "refused_return_uri must be text"),
         # Okta's org authorization server issues tokens for Okta only.
         (
             [entry(issuer="https://acme.okta.example", machine_profile="okta", api_audience="a")],

@@ -30,12 +30,21 @@ export class ApiError extends Error {
   readonly code: string;
   // Where and why a request was refused (a settings proposal's failing fields); never values.
   readonly details: ErrorDetail[];
-  constructor(status: number, code: string, message: string, details: ErrorDetail[] = []) {
+  // A refused sign-in only: the provider's sign-out address for that person, when it opted in.
+  readonly signoutUrl: string | null;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: ErrorDetail[] = [],
+    signoutUrl: string | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.signoutUrl = signoutUrl;
   }
 }
 
@@ -163,15 +172,17 @@ async function toError(response: Response): Promise<ApiError> {
   let code = "error";
   let message = `The API answered ${response.status}.`;
   let details: ErrorDetail[] = [];
+  let signoutUrl: string | null = null;
   try {
     const data = (await response.json()) as {
-      error?: { code?: string; message?: string; details?: ErrorDetail[] };
+      error?: { code?: string; message?: string; details?: ErrorDetail[]; signout_url?: unknown };
     };
     if (data.error?.code) code = data.error.code;
     if (data.error?.message) message = data.error.message;
     if (Array.isArray(data.error?.details)) details = data.error.details;
+    if (typeof data.error?.signout_url === "string") signoutUrl = data.error.signout_url;
   } catch {
     // not JSON: keep the generic message
   }
-  return new ApiError(response.status, code, message, details);
+  return new ApiError(response.status, code, message, details, signoutUrl);
 }

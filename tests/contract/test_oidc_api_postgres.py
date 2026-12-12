@@ -64,7 +64,9 @@ class Clock:
 
 
 class Env:
-    def __init__(self, engine: Any, *, iss_supported: bool = True) -> None:
+    def __init__(
+        self, engine: Any, *, iss_supported: bool = True, refused_return: str | None = None
+    ) -> None:
         self.engine = engine
         self.clock = Clock()
         self.idp = TestIssuer()
@@ -84,7 +86,8 @@ class Env:
                         "tenant_id": TENANT,
                         "machine_profile": "rfc9068",
                         "api_audience": API_AUDIENCE,
-                    },
+                    }
+                    | ({"refused_return_uri": refused_return} if refused_return else {}),
                     {
                         "name": "other",
                         "display_name": "Other",
@@ -391,6 +394,70 @@ def test_an_invite_in_another_tenant_does_not_sign_in_here(env: Env) -> None:
     query = env.begin("acme")  # acme signs in to TENANT only
     env.answer(query, sub=unique("s"), email=email)
     assert refused(env.finish(query))
+
+
+REFUSED_RETURN = "https://gawe.example.test/login/refused"
+
+
+def issue(env: Env, query: dict[str, str], **claims: Any) -> list[str]:
+    """Answers the code exchange with an ID token and keeps the token it sent."""
+    sent: list[str] = []
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        token = env.idp.sign(env.idp.id_claims(nonce=query["nonce"], **claims))
+        sent.append(token)
+        return httpx.Response(200, json={"id_token": token, "token_type": "Bearer"})
+
+    env.idp.token_handler = handle
+    return sent
+
+
+def test_a_refused_person_is_sent_to_the_providers_sign_out_when_it_opted_in(
+    engine: Any, caplog: Any
+) -> None:
+    env = Env(engine, refused_return=REFUSED_RETURN)
+    try:
+        query = env.begin()
+        sent = issue(env, query, sub=unique("s"), email=f"{unique('nobody')}@example.test")
+        with caplog.at_level("INFO", logger="gawe.auth"):
+            r = env.finish(query)
+        assert refused(r)
+        assert "sign-in refused: not_invited" in caplog.text
+        url = urlsplit(r.json()["error"]["signout_url"])
+        assert f"{url.scheme}://{url.netloc}{url.path}" == f"{ISSUER}/logout"
+        assert {k: v[0] for k, v in parse_qs(url.query).items()} == {
+            "id_token_hint": sent[0],
+            "client_id": CLIENT_ID,
+            "post_logout_redirect_uri": REFUSED_RETURN,
+        }
+        assert set(r.json()["error"]) == {"code", "message", "signout_url"}  # never the reason
+    finally:
+        env.http.close()
+
+
+def test_without_the_opt_in_a_refusal_carries_no_sign_out_address(env: Env) -> None:
+    query = env.begin()
+    env.answer(query, sub=unique("s"), email=f"{unique('nobody')}@example.test")
+    r = env.finish(query)
+    assert refused(r) and "signout_url" not in r.json()["error"]
+
+
+def test_a_token_that_failed_its_checks_never_comes_back_as_a_hint(engine: Any) -> None:
+    env = Env(engine, refused_return=REFUSED_RETURN)
+    try:
+        email, _ = invite(env.engine)
+        query = env.begin()
+        env.idp.token_handler = lambda _r: httpx.Response(
+            200,
+            json={"id_token": env.idp.sign(env.idp.id_claims(nonce="another", email=email))},
+        )
+        r = env.finish(query)
+        assert refused(r) and "signout_url" not in r.json()["error"]
+        query = env.begin()  # nor a refusal before any token, such as a replayed state
+        r = env.finish({"state": "not-a-request-we-made"})
+        assert refused(r) and "signout_url" not in r.json()["error"]
+    finally:
+        env.http.close()
 
 
 def test_a_token_endpoint_failure_is_refused(env: Env) -> None:

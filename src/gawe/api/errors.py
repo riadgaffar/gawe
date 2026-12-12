@@ -45,6 +45,11 @@ class SignInRefusedError(ApiError):
     status = 401
     code = "sign_in_refused"
 
+    def __init__(self, message: str, signout_url: str | None = None) -> None:
+        super().__init__(message)
+        # The provider's sign-out address for this refused person, or None. Never the reason.
+        self.signout_url = signout_url
+
 
 class TooManyRequestsError(ApiError):
     status = 429

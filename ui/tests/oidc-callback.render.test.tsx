@@ -71,6 +71,37 @@ test.each([
   expect(response.cookies.get(TOKEN_COOKIE)).toBeUndefined();
 });
 
+test("a refusal carrying the provider's sign-out address goes there, with no session", async () => {
+  const signout = "https://idp.example.test/logout?id_token_hint=t&post_logout_redirect_uri=x";
+  const finish = finishing(async () => {
+    throw new ApiError(401, "sign_in_refused", "sign-in refused", [], signout);
+  });
+  const response = await handleCallback(
+    request(`/auth/callback/acme?code=c&state=${STATE}`, signInCookie("acme", STATE)),
+    "acme",
+    { finish, secure: false },
+  );
+  expect(response.status).toBe(303);
+  expect(response.headers.get("location")).toBe(signout);
+  expect(response.cookies.get(TOKEN_COOKIE)).toBeUndefined();
+  expect(response.cookies.get(SIGNIN_COOKIE)?.maxAge).toBe(0);
+});
+
+test.each([
+  ["javascript:alert(1)", 401],
+  ["https://idp.example.test/logout", 500],
+])("an address that isn't http(s), or not on a refusal, is ignored (%s, %d)", async (address, status) => {
+  const finish = finishing(async () => {
+    throw new ApiError(status, "x", "x", [], address);
+  });
+  const response = await handleCallback(
+    request(`/auth/callback/acme?code=c&state=${STATE}`, signInCookie("acme", STATE)),
+    "acme",
+    { finish, secure: false },
+  );
+  expect(response.headers.get("location")).toMatch(/^https:\/\/gawe\.example\.test\/login\?error=/);
+});
+
 test("an already-ended session sets a cookie that ends at once", async () => {
   const finish = finishing(async () => ({ session_token: "gs_s", expires_at: "2026-12-03T11:00:00Z" }));
   const response = await handleCallback(

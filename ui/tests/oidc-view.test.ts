@@ -94,6 +94,7 @@ test("the sign-in page's notices are fixed text", () => {
   assert.equal(loginNotice({ signed_out: "1" }), "You are signed out of GAWE.");
   assert.match(loginNotice({ error: "signed_out" }) ?? "", /session ended/);
   assert.equal(loginNotice({}), null);
+  assert.match(loginNotice({ error: "refused_signed_out" }) ?? "", /signed out of the sign-in provider/);
   const odd = loginNotice({ error: "<script>alert(1)</script>" }) ?? "";
   assert.ok(!odd.includes("script"));
 });

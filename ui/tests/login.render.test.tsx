@@ -13,6 +13,7 @@ vi.mock("@/lib/demo", () => ({ demoGate: async () => null }));
 vi.mock("@/app/actions", () => ({ beginSignIn: vi.fn(), login: vi.fn() }));
 
 const { default: LoginPage } = await import("../app/login/page");
+const { default: RefusedPage } = await import("../app/login/refused/page");
 
 async function page(params: Record<string, string> = {}) {
   render(await LoginPage({ searchParams: Promise.resolve(params) }));
@@ -65,7 +66,7 @@ test("a provider without a sign-out page is named, with no link", async () => {
   expect(screen.queryByRole("link", { name: /Sign out of/ })).not.toBeInTheDocument();
 });
 
-test("the provider note shows only after sign-out", async () => {
+test("the provider note shows only after sign-out or a refusal", async () => {
   answers([{ name: "acme", display_name: "Acme", signout_url: "https://idp.example.test/logout" }]);
   await page();
   expect(screen.queryByText(/may still be signed in to/)).not.toBeInTheDocument();
@@ -75,6 +76,24 @@ test("an ended session and a refused sign-in are explained", async () => {
   answers([{ name: "acme", display_name: "Acme" }]);
   await page({ error: "signed_out" });
   expect(screen.getByText(/Your session ended/)).toBeVisible();
+});
+
+test("a refused sign-in links to the provider's sign-out, since its session is still open", async () => {
+  answers([{ name: "acme", display_name: "Acme", signout_url: "https://idp.example.test/logout?client_id=ui" }]);
+  await page({ error: "refused" });
+  expect(screen.getByText(/can't sign in to GAWE/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Sign out of Acme" })).toHaveAttribute(
+    "href",
+    "https://idp.example.test/logout?client_id=ui",
+  );
+});
+
+test("after the provider signed a refused person out, the page says so and offers no sign-out", async () => {
+  answers([{ name: "acme", display_name: "Acme", signout_url: "https://idp.example.test/logout" }]);
+  render(await RefusedPage());
+  expect(screen.getByText(/can't sign in to GAWE/)).toHaveTextContent(/signed out of the sign-in provider/);
+  expect(screen.queryByRole("link", { name: /Sign out of/ })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Sign in with Acme" })).toBeInTheDocument();
 });
 
 test("an unreachable API shows neither form", async () => {

@@ -257,7 +257,10 @@ def create_app(
             headers = {"WWW-Authenticate": "Bearer"}
         elif isinstance(exc, TooManyRequestsError):
             headers = {"Retry-After": str(exc.retry_after)}
-        return _error(exc.status, exc.code, exc.message, headers, exc.details)
+        extra = None
+        if isinstance(exc, SignInRefusedError) and exc.signout_url:
+            extra = {"signout_url": exc.signout_url}
+        return _error(exc.status, exc.code, exc.message, headers, exc.details, extra)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -330,9 +333,9 @@ def create_app(
             raise TooManyRequestsError("too many failed attempts; try again later", wait)
         try:
             signed = flow.finish(body.provider, code=body.code, state=body.state, iss=body.iss)
-        except SignInFailed:
+        except SignInFailed as exc:
             failures.record_failure(client)
-            raise SignInRefusedError("sign-in refused") from None
+            raise SignInRefusedError("sign-in refused", exc.signout_url) from None
         return {"session_token": signed.session_token, "expires_at": signed.expires_at.isoformat()}
 
     @app.post("/v1/auth/signout", status_code=204)
@@ -616,8 +619,11 @@ def _error(
     message: str,
     headers: dict[str, str] | None = None,
     details: list[dict[str, str]] | None = None,
+    extra: dict[str, str] | None = None,
 ) -> JSONResponse:
     error: dict[str, Any] = {"code": code, "message": message}
     if details:
         error["details"] = details
+    if extra:
+        error |= extra
     return JSONResponse({"error": error}, status_code=status, headers=headers)

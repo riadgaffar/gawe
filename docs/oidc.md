@@ -74,6 +74,14 @@ It uses whatever database `GAWE_DATABASE_URL` or `GAWE_DB_*` names and doesn't c
 local, so never point it at a shared one. It never edits `.env` and never migrates. Running it
 again is safe. `make oidc-dev ARGS="--tenant NAME"` picks another tenant.
 
+Keycloak reads the realm file only when its container is created. After the realm file changes
+(as when it gained the `/login/refused` return address), recreate it, then run `make oidc-dev`
+again and restart `make api`:
+
+```bash
+docker compose --profile oidc up -d --force-recreate keycloak
+```
+
 The realm gives alice, bob and the scripts fixed IDs, so recreating the Keycloak container keeps
 their links working. A database linked under a realm from before the IDs were fixed refuses
 them with "That account can't sign in to GAWE". There is no unlink command yet, so start from a
@@ -106,7 +114,8 @@ python3 -c 'import json; r=json.load(open("keycloak/gawe-realm.json")); [print(u
 ```
 
 **Carol is in the realm but not invited**, so signing in as `carol` shows "That account can't
-sign in to GAWE". To try an invite, sign in as Alice, invite carol@dev.test on the People page,
+sign in to GAWE", and GAWE signs her out of Keycloak at once ([Refused sign-ins](#refused-sign-ins)).
+To try an invite, sign in as Alice, invite carol@dev.test on the People page,
 then switch to Bob and approve it. Carol can sign in after that.
 
 **To switch from Alice to Bob**, sign out of GAWE, then use the **Sign out of Keycloak** link on
@@ -151,8 +160,9 @@ can't both use port 5432: give one `GAWE_DB_PORT=5433` in its `.env` and run `ma
    ```
 
    Optional keys: `trusted_audiences` (extra ID-token audiences, normally none),
-   `machine_profile` and `api_audience` (for scripts, below), and `token_auth`
-   (`client_secret_basic`, the default, or `client_secret_post`).
+   `machine_profile` and `api_audience` (for scripts, below), `token_auth`
+   (`client_secret_basic`, the default, or `client_secret_post`), and `refused_return_uri`
+   ([Refused sign-ins](#refused-sign-ins)).
 
    The issuer decides the tenant: one provider per tenant. At startup the API refuses unknown
    keys, two providers sharing a name, issuer, callback or tenant, a callback whose last segment
@@ -212,14 +222,8 @@ security admin with the [operator commands](#operator-commands), and have both s
 approves each invite that adds access. Each invited person signs in through the provider; the
 first sign-in links them by verified email.
 
-**"That account can't sign in to GAWE"** means GAWE refused someone the provider accepted: they
-aren't invited, are disabled, their provider doesn't mark the email verified, or the invite is
-already linked to a different provider account. The API log says which, as `sign-in refused:
-not_invited`, `not_active`, `email_unverified` or `already_linked`. GAWE opened no session,
-so there is nothing to sign out of in GAWE, but the provider still has them signed in: the next
-"Sign in with …" goes straight back as the same person. Use the provider's own sign-out page (for
-the local Keycloak, `http://localhost:8080/realms/gawe/protocol/openid-connect/logout`) before
-trying as someone else. The refused page doesn't link to it yet.
+**"That account can't sign in to GAWE"** means GAWE refused someone the provider accepted; see
+[Refused sign-ins](#refused-sign-ins).
 
 ## Operator commands
 
@@ -302,6 +306,31 @@ to it as **Sign out of …**. That page belongs to the provider, which may ask t
 Use the link:
 - on a shared computer, so the next person can't sign in as you;
 - to sign in as someone else in the same browser, as when switching between test people.
+
+## Refused sign-ins
+
+GAWE refuses someone the provider accepted when they aren't invited, are disabled, their provider
+doesn't mark the email verified, or the invite is already linked to a different provider
+account. The API log says which, as `sign-in refused: not_invited`, `not_active`,
+`email_unverified` or `already_linked`. GAWE opens no session, but the provider has already
+signed the person in, so the next "Sign in with …" in that browser would go straight back as
+them. What happens next depends on the provider file:
+
+- **With `refused_return_uri`**, GAWE signs them out of the provider at once. The browser goes
+  to the provider's sign-out page with the ID token it just checked (`id_token_hint`), so the
+  provider ends that session without asking, and comes back to that address, which shows
+  "That account can't sign in to GAWE" and that they were signed out. The next sign-in asks
+  for a password. Set it to the UI's `/login/refused`, for example
+  `https://gawe.acme.example/login/refused`, and register the same address at the provider as
+  a post-logout redirect (Keycloak: *Valid post logout redirect URIs*). The provider must
+  publish a sign-out endpoint; without one the setting does nothing.
+- **Without it** (the default), the refused page links to the provider's sign-out, as after
+  [signing out](#signing-out), and the person uses it themselves.
+
+Leave it off for a company provider whose session covers other apps: signing out there signs
+the person out of their email and the rest too (design D8). `make oidc-dev` turns it on for the
+local Keycloak, which holds nothing else. The ID token travels in the sign-out address, so it
+reaches the browser's history and the provider's log (T76).
 
 ## Disabling someone
 
