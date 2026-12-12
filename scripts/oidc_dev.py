@@ -6,9 +6,12 @@
    doesn't check that the database is local: point it only at a development database. It never
    migrates anything itself.
 3. Writes the provider file to .oidc-dev/providers.json (ignored by git).
-4. Invites the realm's two people (alice@dev.test as case_manager, bob@dev.test as
-   legal_reviewer) and registers both script clients as services. Safe to run again: people
-   already linked and services already registered are left as they are.
+4. Invites two of the realm's people and registers both script clients as services. Alice
+   (alice@dev.test) is a case manager and an admin, Bob (bob@dev.test) a legal reviewer and a
+   security admin, so together they are the tenant's governing pair and the People page works:
+   Alice can invite Carol (carol@dev.test, in the realm but not invited) and Bob approves. Safe
+   to run again: a person already linked keeps their link and gets any of these roles they lack;
+   services already registered are left as they are.
 5. Prints the lines to add to .env. It never edits .env.
 
 The realm's passwords and secrets are public test fixtures. They work wherever the realm is
@@ -37,7 +40,10 @@ OUT_DIR = ROOT / ".oidc-dev"
 ISSUER = "http://localhost:8080/realms/gawe"
 CALLBACK = "http://localhost:3000/auth/callback/keycloak"
 SECRET_ENV = "GAWE_OIDC_KEYCLOAK_SECRET"
-PEOPLE = (("alice@dev.test", "case_manager"), ("bob@dev.test", "legal_reviewer"))
+PEOPLE = (
+    ("alice@dev.test", ("case_manager", "admin")),
+    ("bob@dev.test", ("legal_reviewer", "security_admin")),
+)
 SCRIPTS = ("gawe-script-a", "gawe-script-b")
 
 
@@ -104,6 +110,25 @@ def registered(engine: Any, subject: str) -> bool:
         )
 
 
+def invite_people(engine: Any, tenant_id: str) -> list[str]:
+    """Invites PEOPLE, or gives a person already linked the roles they lack. One line each."""
+    lines = []
+    for email, roles in PEOPLE:
+        try:
+            commands.invite(engine, tenant_id, email, roles=roles, allow_no_governing_pair=True)
+            lines.append(f"invited {email} ({', '.join(roles)})")
+        except commands.AdminError as exc:
+            if "already linked" not in str(exc):
+                lines.append(f"left {email} as is: {exc}")
+                continue
+            # Linked under an older run that gave fewer roles: add what's missing, keep the link.
+            now = commands.change_roles(
+                engine, tenant_id, email, add=roles, remove=(), allow_no_governing_pair=True
+            )
+            lines.append(f"left {email} linked; roles now {', '.join(now)}")
+    return lines
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="make oidc-dev", description=__doc__.split("\n")[0])
     parser.add_argument("--tenant", default="dev-tenant", help="tenant id or name")
@@ -134,12 +159,8 @@ def main(argv: list[str]) -> int:
     providers.write_text(json.dumps({"providers": [provider]}, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {providers.relative_to(ROOT)}")
 
-    for email, role in PEOPLE:
-        try:
-            commands.invite(engine, tenant_id, email, roles=[role], allow_no_governing_pair=True)
-            print(f"invited {email} ({role})")
-        except commands.AdminError as exc:
-            print(f"left {email} as is: {exc}")
+    for line in invite_people(engine, tenant_id):
+        print(line)
     for client in SCRIPTS:
         subject = service_subject(client, secrets[client])
         if registered(engine, subject):
@@ -161,8 +182,9 @@ def main(argv: list[str]) -> int:
     print(f"GAWE_OIDC_PROVIDERS={providers}")
     print(f"{SECRET_ENV}={secrets['gawe-ui']}")
     print("\nThe sign-in page then shows 'Sign in with Keycloak (local test realm)'. The test")
-    print("people's passwords are in keycloak/gawe-realm.json. Remove the lines to go back to")
-    print("token mode.")
+    print("people's passwords are in keycloak/gawe-realm.json. Carol isn't invited: sign in as")
+    print("alice and invite carol@dev.test on the People page, then approve it as bob. Remove")
+    print("the lines to go back to token mode.")
     return 0
 
 

@@ -9,12 +9,21 @@ make ui-dev         # http://localhost:3000, needs `make api` running
 make ui-check       # typecheck + model tests + rendered component tests + production build
 ```
 
+`make ui-dev` runs Next.js's development server, for this machine only. To serve the UI to other
+people, build it and run the build (`npm run build`, then `npm run start`) behind HTTPS; see
+[Running it for real](../docs/oidc.md#running-it-for-real).
+
 Node 22.6 or newer (the unit tests run TypeScript directly).
 
 ## How it works
 
-- **Sign-in:** paste a dev token. A server action checks it with `GET /v1/me` and stores it in an
-  httpOnly, SameSite=Lax cookie. Page code and browser JavaScript never see it.
+- **Sign-in** follows the API's mode. In token mode (development and the demo) you paste a dev
+  token; a server action checks it with `GET /v1/me`. In OIDC mode the page offers "Sign in
+  with …" for each provider and `/auth/callback/{provider}` finishes it ([oidc.md](../docs/oidc.md)).
+  Either way the token or session is kept in an httpOnly, SameSite=Lax cookie; page code and
+  browser JavaScript never see it.
+- **People** (OIDC mode): admins invite people and change roles on the People page, and a
+  security admin approves anything that adds access.
 - **Pages** are server components that call the API with the cookie's token (`lib/session.ts`,
   `lib/api-client.ts`). Mutations are server actions (`app/actions.ts`); Next checks their origin.
 - **Live updates:** the run page opens an `EventSource` on `/api/runs/{id}/events`, a route handler
@@ -51,8 +60,11 @@ See [M28's design and checkpoint](../docs/m28-design.md).
 ## Configuration
 
 `GAWE_API_URL` (default `http://127.0.0.1:8000`) and `GAWE_UI_SECURE_COOKIE=1` over HTTPS.
+`GAWE_UI_DEMO=1` turns on the packaged demo's sign-in pages (only `make demo` sets it; never set it
+on a server).
 Samples in `public/samples/` are copied from the apps by `python scripts/sync_ui_samples.py`.
 
 ## Not included (MVP)
 
-User management, registration, pagination, profile discovery (the profile is a text field).
+Self-registration (people are invited), pagination, profile discovery (the profile is a text
+field).

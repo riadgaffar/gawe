@@ -64,7 +64,9 @@ make oidc-dev
 It starts Keycloak on 127.0.0.1:8080, then shows the database and tenant it is about to change and
 asks `[y/N]`. Check that it names your development database, then answer `y`. It:
 - writes `.oidc-dev/providers.json`;
-- invites alice@dev.test (case manager) and bob@dev.test (legal reviewer);
+- invites alice@dev.test (case manager and admin) and bob@dev.test (legal reviewer and security
+  admin), so the tenant has its governing pair and the People page works. A database from an
+  earlier run keeps its links, and the two get the roles they lack;
 - registers the two script clients as services;
 - prints three lines for `.env`, ending with the UI client's secret.
 
@@ -102,6 +104,10 @@ them:
 ```bash
 python3 -c 'import json; r=json.load(open("keycloak/gawe-realm.json")); [print(u["username"], c["value"]) for u in r["users"] if not u.get("serviceAccountClientId") for c in u.get("credentials", [])]'
 ```
+
+**Carol is in the realm but not invited**, so signing in as `carol` shows "That account can't
+sign in to GAWE". To try an invite, sign in as Alice, invite carol@dev.test on the People page,
+then switch to Bob and approve it. Carol can sign in after that.
 
 **To switch from Alice to Bob**, sign out of GAWE, then use the **Sign out of Keycloak** link on
 the page that follows, then sign in as `bob`. Without the second step, Keycloak signs you
@@ -158,6 +164,62 @@ can't both use port 5432: give one `GAWE_DB_PORT=5433` in its `.env` and run `ma
    `GAWE_UI_SECURE_COOKIE=1` behind HTTPS.
 5. **Invite the first admin and security approver** with the operator commands below; after
    that, admins invite people from the People page.
+
+## Running it for real
+
+`make api`, `make ui-dev` and `make demo` are for one machine: they bind to 127.0.0.1, read
+`.env`, and `make ui-dev` runs Next.js's development server. For people on other machines, run
+the built UI and put both servers behind HTTPS. This is what GAWE assumes; it ships no installer,
+container image or proxy setup.
+
+**What must exist first**
+- Postgres at the latest migration (`make migrate`, or `alembic upgrade head` with the owner's
+  login), with the limited `gawe_app` role the API connects as (`make app-role`).
+- The app registered at the sign-in provider and the provider file written
+  ([Any other provider](#any-other-provider), steps 1–4). Its `redirect_uri` is on the UI's
+  public address.
+- Nothing about people. Groups and roles at the provider are ignored; GAWE keeps its own.
+
+**1. The API.** Start it with the same command `make api` runs, the environment set by your
+service manager instead of `.env`:
+
+```bash
+uvicorn --factory gawe.api.main:create_app_from_env --host 127.0.0.1 --port 8000
+```
+
+Keep it on 127.0.0.1, or on a private network only the UI reaches. Browsers never call the API:
+the UI's server does.
+
+**2. The UI.** Build it once per release, then serve the build:
+
+```bash
+cd ui && npm ci && npm run build
+```
+
+```bash
+cd ui && GAWE_API_URL=http://127.0.0.1:8000 GAWE_UI_SECURE_COOKIE=1 npm run start -- -H 127.0.0.1
+```
+
+`npm run start` serves on port 3000; without `-H` Next.js listens on every address. Put an HTTPS
+proxy in front of it on the public address. Set `GAWE_UI_SECURE_COOKIE=1` whenever it is behind
+HTTPS, or the session cookie can travel over plain HTTP. Never set `GAWE_UI_DEMO` here.
+
+**3. The first two people.** At this point the sign-in page works, but it refuses everyone with
+"That account can't sign in to GAWE": nobody is invited. Invite one admin and a different
+security admin with the [operator commands](#operator-commands), and have both sign in once.
+
+**4. Everyone else.** The admin invites people on the People page, and the security admin
+approves each invite that adds access. Each invited person signs in through the provider; the
+first sign-in links them by verified email.
+
+**"That account can't sign in to GAWE"** means GAWE refused someone the provider accepted: they
+aren't invited, are disabled, their provider doesn't mark the email verified, or the invite is
+already linked to a different provider account. The API log says which, as `sign-in refused:
+not_invited`, `not_active`, `email_unverified` or `already_linked`. GAWE opened no session,
+so there is nothing to sign out of in GAWE, but the provider still has them signed in: the next
+"Sign in with …" goes straight back as the same person. Use the provider's own sign-out page (for
+the local Keycloak, `http://localhost:8080/realms/gawe/protocol/openid-connect/logout`) before
+trying as someone else. The refused page doesn't link to it yet.
 
 ## Operator commands
 
