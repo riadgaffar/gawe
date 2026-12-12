@@ -118,3 +118,26 @@ function utc(iso: string): string {
   const date = new Date(iso);
   return Number.isNaN(date.getTime()) ? "-" : `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
+
+/** The run page's Policy column: the decision policy made before the step ran, kept as a record.
+ * Only a step still waiting for that approval shows it as waiting; afterwards it reads in the
+ * past tense, so "succeeded" beside it isn't mistaken for a second open approval. A denial stays
+ * marked bad: it is why the step never ran. */
+export function policyBadge(
+  outcome: string | null,
+  stepStatus: string,
+): { text: string; tone: Tone } | null {
+  if (!outcome) return null;
+  switch (outcome) {
+    case "needs_approval":
+      return stepStatus === "awaiting_approval"
+        ? { text: "needs approval", tone: "wait" }
+        : { text: "needed approval", tone: "neutral" };
+    case "allow":
+      return { text: "allowed", tone: "neutral" };
+    case "deny":
+      return { text: "denied", tone: "bad" };
+    default:
+      return { text: label(outcome), tone: "neutral" };
+  }
+}

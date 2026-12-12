@@ -17,9 +17,12 @@ The `@dev.test` addresses don't either. The isolation comes from how the contain
 The file holds no signing keys: each import makes its own, so tokens from one Keycloak don't
 verify against another.
 
-- **People:** `alice` (alice@dev.test, case manager) and `bob` (bob@dev.test, legal reviewer),
-  both with verified emails. They match the people in `scripts/seed_dev.sql`. Both hold the
-  realm's default roles, as people in a real realm do, so they can use Keycloak's account console.
+- **People:** `alice` (alice@dev.test), `bob` (bob@dev.test), `carol` (carol@dev.test) and
+  `fiona` (fiona@dev.test), all with verified emails. Alice, bob and fiona match people in
+  `scripts/seed_dev.sql`; carol is there to be invited. Their GAWE roles come from GAWE, not the
+  realm: `make oidc-dev` makes alice a case manager and admin, bob a legal reviewer and security
+  admin, and fiona a finance approver, and leaves carol uninvited. All hold the realm's default
+  roles, as people in a real realm do, so they can use Keycloak's account console.
 - **Names (M36):** the realm's user profile lets only an admin change `firstName` and `lastName`,
   which make up the `name` claim GAWE shows. A person's own change through the account console or
   its API is refused. The live tests check both a rename by an admin and a refused self-rename.

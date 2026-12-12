@@ -5,6 +5,7 @@ import {
   anchorNotice,
   isFinished,
   label,
+  policyBadge,
   relativeTime,
   shortHash,
   toneFor,
@@ -101,4 +102,15 @@ test("the run page says which conditions are only checked, not enforced", async 
   const { readFile } = await import("node:fs/promises");
   const page = await readFile(new URL("../app/runs/[id]/page.tsx", import.meta.url), "utf8");
   assert.match(page, /conditionsNote\(step\.checked_not_enforced\)/);
+});
+
+test("the policy column waits only while the step waits for that approval", () => {
+  assert.deepEqual(policyBadge("needs_approval", "awaiting_approval"), { text: "needs approval", tone: "wait" });
+  for (const status of ["approved", "executing", "succeeded", "rejected", "failed", "prepared"]) {
+    assert.deepEqual(policyBadge("needs_approval", status), { text: "needed approval", tone: "neutral" });
+  }
+  assert.deepEqual(policyBadge("allow", "succeeded"), { text: "allowed", tone: "neutral" });
+  assert.deepEqual(policyBadge("deny", "denied"), { text: "denied", tone: "bad" });
+  assert.deepEqual(policyBadge("something_new", "ready"), { text: "something new", tone: "neutral" });
+  assert.equal(policyBadge(null, "pending"), null);
 });

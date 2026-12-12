@@ -6,10 +6,12 @@
    doesn't check that the database is local: point it only at a development database. It never
    migrates anything itself.
 3. Writes the provider file to .oidc-dev/providers.json (ignored by git).
-4. Invites two of the realm's people and registers both script clients as services. Alice
+4. Invites three of the realm's people and registers both script clients as services. Alice
    (alice@dev.test) is a case manager and an admin, Bob (bob@dev.test) a legal reviewer and a
    security admin, so together they are the tenant's governing pair and the People page works:
-   Alice can invite Carol (carol@dev.test, in the realm but not invited) and Bob approves. Safe
+   Alice can invite Carol (carol@dev.test, in the realm but not invited) and Bob approves. Fiona
+   (fiona@dev.test) is a finance approver, so a run that waits on finance has someone other than
+   the requester, the admin and the security admin to decide it. Safe
    to run again: a person already linked keeps their link and gets any of these roles they lack;
    services already registered are left as they are.
 5. Prints the lines to add to .env. It never edits .env.
@@ -44,6 +46,7 @@ SECRET_ENV = "GAWE_OIDC_KEYCLOAK_SECRET"
 PEOPLE = (
     ("alice@dev.test", ("case_manager", "admin")),
     ("bob@dev.test", ("legal_reviewer", "security_admin")),
+    ("fiona@dev.test", ("finance_approver",)),
 )
 SCRIPTS = ("gawe-script-a", "gawe-script-b")
 

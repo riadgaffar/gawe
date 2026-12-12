@@ -10,7 +10,7 @@ import { notFound } from "next/navigation";
 import { ModelModeLabel } from "@/components/ModelModeLabel";
 import { Person } from "@/components/Person";
 import { Shell } from "@/components/Shell";
-import { StatusBadge } from "@/components/StatusBadge";
+import { PolicyBadge, StatusBadge } from "@/components/StatusBadge";
 import { StepDecision } from "@/components/StepDecision";
 import { ApiError } from "@/lib/api-client";
 import { conditionsNote, isFinished, relativeTime, shortHash } from "@/lib/format";
@@ -84,7 +84,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
       ) : (
         <table>
           <thead>
-            <tr><th>Step</th><th>Tool</th><th>Status</th><th>Policy</th><th>Needs</th><th>Action hash</th></tr>
+            <tr><th>Step</th><th>Tool</th><th>Status</th><th>Policy</th><th>Role</th><th>Action hash</th></tr>
           </thead>
           <tbody>
             {run.steps.map((step, index) => (
@@ -109,7 +109,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
                   </details>}
                 </td>
                 <td>
-                  <StatusBadge status={step.policy_outcome} />
+                  <PolicyBadge outcome={step.policy_outcome} stepStatus={step.status} />
                   {step.policy_rule_ids.length > 0 && <div className="muted">{step.policy_rule_ids.join(", ")}</div>}
                 </td>
                 <td>{step.handoff?.role ?? step.approver_role ?? "-"}</td>

@@ -181,7 +181,9 @@ Main run/step paths (approval and verification may pause them):
 Runs: `created -> planning -> running <-> paused_for_approval -> completed | failed | denied |
 cancelled`. Steps: `pending -> ready -> policy_checked -> awaiting_approval -> approved ->
 executing -> verifying -> succeeded`, with `failed`, `denied` and `rejected` as other ends. Only
-`statemachine.py` defines legal moves, and every new transition needs a test.
+`statemachine.py` defines legal moves, and every new transition needs a test. Every status,
+including hand-offs and read-back, and how to read the run page are in
+[statuses.md](statuses.md).
 
 Undo records: `pending -> armed | unavailable`, then `armed -> requested -> used | failed`.
 Requested records can wait through normal approval and read-back. Terminal original runs stay

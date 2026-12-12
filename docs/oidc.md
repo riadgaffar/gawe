@@ -65,8 +65,9 @@ It starts Keycloak on 127.0.0.1:8080, then shows the database and tenant it is a
 asks `[y/N]`. Check that it names your development database, then answer `y`. It:
 - writes `.oidc-dev/providers.json`;
 - invites alice@dev.test (case manager and admin) and bob@dev.test (legal reviewer and security
-  admin), so the tenant has its governing pair and the People page works. A database from an
-  earlier run keeps its links, and the two get the roles they lack;
+  admin), so the tenant has its governing pair and the People page works, and fiona@dev.test
+  (finance approver), who decides runs that wait on finance. A database from an earlier run
+  keeps its links, and each gets the roles they lack;
 - registers the two script clients as services;
 - prints three lines for `.env`, ending with the UI client's secret.
 
@@ -106,7 +107,7 @@ The API needs a model to start: with a Claude model in `GAWE_LLM_MODEL`, install
 run calls Claude and is billed.
 
 **5. Sign in.** Open http://localhost:3000 and choose "Sign in with Keycloak (local test realm)".
-Sign in as `alice` or `bob`. Their passwords are test fixtures in the realm file; this prints
+Sign in as `alice`, `bob` or `fiona`. Their passwords are test fixtures in the realm file; this prints
 them:
 
 ```bash

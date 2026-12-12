@@ -22,6 +22,9 @@ Node 22.6 or newer (the unit tests run TypeScript directly).
   with …" for each provider and `/auth/callback/{provider}` finishes it ([oidc.md](../docs/oidc.md)).
   Either way the token or session is kept in an httpOnly, SameSite=Lax cookie; page code and
   browser JavaScript never see it.
+- **Run page:** each step's Status is where it is now; its Policy column is the decision made
+  before it ran, shown as waiting only while the step waits for that approval. See
+  [statuses.md](../docs/statuses.md).
 - **People** (OIDC mode): admins invite people and change roles on the People page, and a
   security admin approves anything that adds access.
 - **Pages** are server components that call the API with the cookie's token (`lib/session.ts`,

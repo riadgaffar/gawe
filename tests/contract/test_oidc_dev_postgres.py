@@ -53,10 +53,11 @@ def test_alice_and_bob_are_the_governing_pair_and_carol_is_not_invited(pg_engine
     script = oidc_dev()
     tenant = new_tenant(pg_engine)
     script.invite_people(pg_engine, tenant)
-    for email in ("alice@dev.test", "bob@dev.test"):
+    for email in ("alice@dev.test", "bob@dev.test", "fiona@dev.test"):
         link(pg_engine, tenant, email)
     assert roles(pg_engine, tenant, "alice@dev.test") == ["admin", "case_manager"]
     assert roles(pg_engine, tenant, "bob@dev.test") == ["legal_reviewer", "security_admin"]
+    assert roles(pg_engine, tenant, "fiona@dev.test") == ["finance_approver"]
     with pg_engine.connect() as conn:
         assert governing_pair(conn, tenant)
         carol = conn.execute(
@@ -82,6 +83,7 @@ def test_a_person_linked_by_an_older_run_keeps_the_link_and_gets_the_missing_rol
     assert lines == [
         "left alice@dev.test linked; roles now admin, case_manager",
         "left bob@dev.test linked; roles now legal_reviewer, security_admin",
+        "invited fiona@dev.test (finance_approver)",  # new to this tenant: a plain invite
     ]
     with pg_engine.connect() as conn:
         links = conn.execute(
@@ -89,4 +91,5 @@ def test_a_person_linked_by_an_older_run_keeps_the_link_and_gets_the_missing_rol
             {"t": tenant},
         ).scalar_one()
     assert links == 2
-    assert script.invite_people(pg_engine, tenant) == lines  # a third run changes nothing more
+    # Another run changes nothing more; fiona, never linked, is simply invited again.
+    assert script.invite_people(pg_engine, tenant) == lines
