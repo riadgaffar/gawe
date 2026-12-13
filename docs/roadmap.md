@@ -46,6 +46,8 @@ adds. If verification fails twice on a milestone, stop and report instead of loo
 | M35 | Effect containment, measured: did a permitted action change or reveal only what was allowed? A test-only help desk app over an adversarial ticket system whose ten switches copy common help desk behaviour (back-references, cascades, notifications, related records, scheduled work, a connector that ignores the tenant). Each scenario has a hand-written expectation; an effect oracle diffs numbered snapshots of every fixture store by field and interval, and a disclosure oracle follows marked text into every place GAWE stores, sends or shows it. Today's gaps are pinned as strict expected failures; `python -m bench effects` records findings as identities and compares them with a baseline. Threat rows T61–T63 and the A/I/C property table. Measurement only: no engine, API, UI or Postgres change | Done (2026-12-05; committed `fb24377`, merged to main): 4252 passed, 199 skipped, 11 expected failures; Postgres 247, schema 202; check-docs 442/0; scripted 38, integrity 23, undo 4, replay 9, record-changes 18 and demo 26 identical to M34. Eleven gaps pinned (EFFECT-01a–d, EFFECT-02a–e and 02g, TIME-01a); EFFECT-02f and TIME-01b contained; AUTH-02, APPROVAL-01 and AUDIT-01 hold. `effects` baseline `20261205T024050Z-effects`: 32 cases, 38 findings. No migration; no paid runs. See [m35-design.md](m35-design.md), [m35-plan.md](m35-plan.md) and [results.md](results.md#m35-effect-containment) |
 | M36 | People shown by name: the OIDC `name` claim from the ID token at each sign-in (the provider's name wins over the operator's), one rule for every name on the way in and out, `GET /v1/people` for up to 100 ids in the caller's tenant (not for scripts), and `/v1/me` with the caller's name and email. Decision and request lines show the email or user id beside the name; the audit page shows ids as visible text. Names are display only. Sign-in now locks the person `FOR NO KEY UPDATE`, so two sign-ins writing a name don't deadlock. Migration 0015. The test Keycloak realm stops people renaming themselves | Done (2026-12-05; committed `1ee7b17`, merged to main): 4305 passed, 221 skipped, 11 expected failures; Postgres 267, schema 215; live OIDC 7 against Keycloak 26.8.2; check-docs 460/0; UI 124 node and 69 render tests; scripted 38, integrity 23, undo 4, replay 9, record-changes 18, demo 26 and effects 32 identical to their baselines. Threat row T64. See [m36-design.md](m36-design.md) and [m36-plan.md](m36-plan.md) |
 | M37 | Contract documents from the system of record: contract review can start from a contract id and read the contract's own file instead of an upload (`GAWE_CONTRACT_DOCUMENTS=source` on the mock; always in Salesforce mode, where uploads are refused). PDF with a text layer, `.docx`, text and Markdown, typed from the bytes and extracted in a child process with hard limits (10 MB, 500 pages, 200,000 characters, 30 seconds, two at a time; memory and CPU on Linux); scans, image-heavy and sparse files are refused, never cut short; hidden text and tracked changes are kept and marked on the run. The run records which version it read (`source_version`); preparation chooses the file again and refuses `document_changed`; a run is bound to its own contract (`wrong_contract`). In Salesforce the contract names its file in `Gawe_Document_Id__c`, three triggers move the revision on every file change, and a `document_bound` probe, run through the owner's `sf` session and bound to the org, must pass before Salesforce mode starts. Every document attempt is recorded and `python -m gawe.admin coverage` reports what's unresolved. A refusal card shows when the file changed. Migration 0016 | Done (2026-12-06; committed `950ece6`, merged to main): 4554 passed, 231 skipped, 11 expected failures; Postgres (`tests/integration`, `tests/contract`) and migration 0016 down and up on a throwaway database; UI 151 node and 81 render tests; check-docs 528/0; live on the owner's org: 18 Apex tests, probes 5 of 5 (`document_bound` 25 of 25 checks), `make test-live` 13, `make live-files` 4 of 4, and a refusal in the browser after a new file version; scripted 38, integrity 23, undo 4, replay 9, record-changes 18, demo 26 and effects 32 identical to M36; a seven-mutation negative matrix, each caught. New runtime dependencies `pypdf` and `defusedxml`. No paid runs. Proved with generated files only: no file saved by Word, from a scanner or with an OCR layer. Threat rows T65–T70. See [m37-design.md](m37-design.md), [m37-plan.md](m37-plan.md) and [salesforce.md](salesforce.md) |
+| M38 | Authority that changes during a run, measured: what GAWE does when a requester, approver or proposer loses a role or is disabled, a setting or rule changes, a run is cancelled mid-pass, or an approval outlives its lifetime, at an exact boundary (before a step's decision, after approval and before the claim, inside a failing attempt, before a tool call, across a restart). 25 scenarios through the real API with OIDC sessions on Postgres, a test-owned runner and barriers, and a causal record that scores dispatches from tool invocations; 5 rows reference existing tests. Each row is a control, an accepted snapshot or undecided; M38 calls nothing a violation. Ends with a decision record of the options, for the owner | Done (2026-12-13; S1–S5 committed `156d3c5`, `c2a6c9e`, `c963b05`, `fadbd04`, `399247f`, S6 with this row): 4655 passed, 342 skipped, 11 expected failures; Postgres 392 passed, 1 skipped; schema 330; check-docs 566/0. Every scenario observed what reading the code predicted, and passed five repeat runs in a row. 10 control, 5 accepted snapshot, 15 undecided; 22 effects after a change, 16 of them from undecided rows. After approval GAWE reads no person again for ordinary work; a cancel waits for the pass it arrives in. No change under `src/`, `migrations/`, `ui/` or `bench/`; scripted 38, integrity 23, undo 4, replay 9, record-changes 18, demo 26 and effects 32 identical to 2026-12-08. No paid runs. No new threat rows: the decision adds them. See [m38-design.md](m38-design.md), [m38-plan.md](m38-plan.md), [m38-authority-lifetime.md](m38-authority-lifetime.md) and [results.md](results.md#m38-authority-that-changes-during-a-run) |
+| M39 | Enforce how long authority lasts in a run, as the owner decides in [m38-authority-lifetime.md](m38-authority-lifetime.md); the M38 pins that decision marks as wrong change with it | Waiting on the decision record |
 
 M28 completes item 12. Item 13 remains waiting for a real mail system and directory in Pilot-ready.
 M29 is the packaged demo; M30 lets a company change its settings itself; M31 connects contract review
@@ -54,7 +56,8 @@ reason. M35 measures whether a permitted action changed or revealed only what it
 M36 shows people by name instead of user id. M37 reads each contract's own file from the contract
 system and binds the rating to it. M33 lets a company change its own people and roles through
 governed runs: an admin proposes, a different security approver approves anything that adds
-access, and the company always keeps that pair.
+access, and the company always keeps that pair. M38 measures what happens when authority changes while a run
+is under way, and ends with a decision record; M39 waits on that decision.
 
 **Pilot-ready** now has both halves: a first real connector (M31, Salesforce, against a Developer
 Edition org) and OIDC sign-in (M32, tested against a local Keycloak), with people and roles
@@ -413,6 +416,44 @@ the threat row change together.
   "related records withheld". The document source would return only the ticket's own body.
 - **Deferred effects:** a declared "leaves scheduled work" property. Writes with it are
   prepare-only, or need a target that can revoke the work.
+
+### Model choice per job, with qualification
+
+Noted 2026-12-12; a milestone candidate, not scheduled, and not before M38 is through. GAWE is
+built to swap models (the Reader and Planner call only `LLMProvider.complete`), but only the
+Anthropic API is implemented and only Claude has been measured. Companies hold licences for other
+models, some can't send contracts outside their own cloud or network, and models are retired
+faster than before. Policy holds whichever model plans; what changes with the model is quality:
+how often the Reader misses a risk, how often the Planner is fooled, and how often either fails.
+M18 showed a model can be unsafe to rely on for one job and fine for another (Haiku: high-severity
+recall 12.9% against Sonnet's 30.1% as the Reader; never fooled as the Planner, but 5 of 15 honest
+runs unplanned).
+
+Four slices, each useful alone:
+
+1. **Model per job, recorded per run.** The Reader and Planner configured separately (provider
+   plus exact model id); the model id on every run and in its audit trail; Bedrock, Vertex and
+   Foundry through the Anthropic SDK's own clients, for companies that allow Claude only inside
+   their own cloud.
+2. **Qualification and a gate.** A command runs the model-dependent suites (Reader accuracy on
+   CUAD, the attack suite, planning on honest runs) for one model and one job, against bars set in
+   a file before the run, paired with the reference model and with confidence intervals, as M18
+   did. The engine suites test GAWE's code and don't need rerunning. A job can only point at a
+   model id with a passing result; a new model version needs a new run. Model choice is a
+   governed setting (M30's two-person run) and a control (T41): a cheaper, weaker model must not
+   be one admin's decision.
+3. **More providers.** One adapter for OpenAI-compatible endpoints, which covers many vendors and
+   common on-prem servers; one or two non-Claude models qualified, including one that fails, to
+   show the gate works.
+4. **Watching after a switch.** The next-day review's "missed risk" rate per model, since
+   benchmark contracts aren't a company's own.
+
+Slices 1 and 2 belong together: a gate without per-run records can't be audited. Slices 3 and 4
+wait for a company that needs another provider. Open before any design: whether model choice is
+per company, per deployment or both (likely the deployment lists allowed providers and each
+company picks from them); whether a model must match the reference or stay within a margin of it;
+who pays for qualification runs; and whether a company may add its own sample documents, which
+would then go to the model being qualified.
 
 ## Considered and declined
 

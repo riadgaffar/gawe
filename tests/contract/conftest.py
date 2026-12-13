@@ -24,6 +24,17 @@ BOB = "00000000-0000-0000-0000-000000000002"
 URL = os.environ.get("GAWE_TEST_DATABASE_URL")
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]) -> Any:
+    """Keep each phase's report on the item, so a fixture's teardown can tell whether its test
+    failed (M38 keeps a failed scenario's evidence before its schema is dropped)."""
+    from tests.fixtures.temporal.evidence import REPORTS
+
+    report = yield
+    item.stash.setdefault(REPORTS, {})[report.when] = report
+    return report
+
+
 @dataclass
 class Backend:
     name: str
