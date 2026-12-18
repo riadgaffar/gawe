@@ -28,12 +28,16 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn, Protocol
+from uuid import uuid4
 
 from jsonschema import Draft202012Validator
 
-from gawe.core.approvals import ApprovalNotGrantedError, ApprovalService
+from gawe.core.approvals import ApprovalNotGrantedError, ApprovalRecord, ApprovalService
 from gawe.core.audit import AuditLog
+from gawe.core.authority import AuthorityCheck
+from gawe.core.cancel import NO_GATE, AdmissionRefusal, CancelGate, admit
 from gawe.core.canonical import action_hash, canonical_json, sha256_hex
+from gawe.core.governed import DISPATCH_FENCED, Fence
 from gawe.core.guarantees import DispatchCondition
 from gawe.core.maintenance import JobConflictError, MaintenanceJob
 from gawe.core.models import PolicyDecision, ToolManifest
@@ -51,7 +55,7 @@ from gawe.core.records import (
 from gawe.core.refusals import REFUSAL_CODES
 from gawe.core.registry import RegistryError, ToolRegistry
 from gawe.core.statemachine import StepStatus
-from gawe.core.verification import VerificationResolver
+from gawe.core.verification import JOB_LEASE, READMIT, VerificationResolver
 from gawe.core.verifier import Verifier
 
 ACTOR = "gawe.executor"
@@ -82,6 +86,9 @@ class ToolCall:
     step_id: str
     attempt: int
     idempotency_key: str
+    # M39 D6: the write intent the call runs under, which a governed apply checks again inside
+    # its own transaction. None outside the write path.
+    fence: Fence | None = None
 
 
 class ToolImplementation(Protocol):
@@ -117,6 +124,11 @@ def idempotency_key(step_action_hash: str) -> str:
     )
 
 
+def _proven_unsent(exc: BaseException) -> bool | None:
+    """False when the tool's contract proves the target was never reached, else None."""
+    return False if isinstance(exc, ToolPreDispatchError) else None
+
+
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -146,7 +158,16 @@ class Executor:
         sleep: Callable[[float], None] = time.sleep,
         prepare_only: frozenset[tuple[str, str]] = frozenset(),
         conditions: Mapping[tuple[str, str], Sequence[DispatchCondition]] | None = None,
+        authority: AuthorityCheck | None = None,
+        gate: CancelGate = NO_GATE,
+        refused: AdmissionRefusal | None = None,
     ) -> None:
+        # M39 D1: the requester and approver read again before every attempt of a write.
+        self._authority = authority
+        # M39 D7: every attempt, a retry and a read's retry included, is admitted under the
+        # run's cancel gate; a registered cancel, or a run-ending failure (D5), refuses it.
+        self.gate = gate
+        self.refused = refused
         self._prepare_only = prepare_only
         self._conditions = {k: tuple(v) for k, v in (conditions or {}).items()}
         self._steps = steps
@@ -172,7 +193,7 @@ class Executor:
         if self.verification and (step.tool, step.tool_version) in self.verification.adapters:
             existing = self.verification.find(step)
             if existing is not None and not existing.continued:
-                # This branch can only read/apply a persisted intent, never dispatch a tool.
+                # An intent proven unsent is re-admitted (M39 D2); any other is only read back.
                 return self.reconcile(step)
         if (step.tool, step.tool_version) in self._prepare_only:
             # M20: whatever was decided or approved, this action is a person's to carry out.
@@ -201,7 +222,7 @@ class Executor:
         impl = self._tools.get(step.tool)
         if impl is None:
             return self._fail(step, "tool_not_implemented")
-        if any(Draft202012Validator(manifest.input_schema).iter_errors(step.resolved_args)):
+        if self._args_invalid(manifest, step):
             return self._fail(step, "args_schema_invalid")
 
         if self.verification and (step.tool, step.tool_version) in self.verification.adapters:
@@ -230,6 +251,9 @@ class Executor:
             status = self.verification.resolve(step, owned=owned)
         except (JobConflictError, StaleStateError) as exc:
             raise ConcurrentExecutionError(str(exc)) from exc
+        if status == READMIT:
+            # Nothing under the intent was sent, so it is a dispatch to admit again, not a read.
+            return self.readmit(step)
         attempts = len(self._executions.attempts(step.run_id, step.step_id))
         saved = self._steps.get(step.run_id, step.step_id)
         output = self._executions.load_output(step.run_id, step.step_id)
@@ -255,7 +279,7 @@ class Executor:
         plan_version = self.verification.runs.get(step.run_id).plan_version
         keys = {
             idempotency_key(step.action_hash),
-            operation_identity(step.action_hash, plan_version),
+            operation_identity(step.action_hash, plan_version, step.authorization_generation),
         }
         if any(a.idempotency_key in keys for a in history):
             # A pre-S3 executing row has no trustworthy original verification deadline.
@@ -266,19 +290,158 @@ class Executor:
             raise ConcurrentExecutionError(str(exc)) from exc
         if not inserted:
             return self.reconcile(step)
-        attempts = 0
+        return self._dispatch(step, manifest, impl, decision, job, prior=0)
+
+    def readmit(self, step: StepRecord) -> StepOutcome:
+        """Send again under an intent that is proven never to have reached its target (M39 D2).
+
+        The intent's own lease is the ownership that counts: it is taken here, not the step's,
+        so a re-admission doesn't wait for the step-level takeover. Under it, everything that
+        allows re-admission is read again, and only then may a failed check settle the intent
+        `not_dispatched`, which is safe because nothing under it was sent. Then every check a
+        fresh dispatch runs is run, and the write is sent from the next attempt number.
+        """
+        resolver = self.verification
+        assert resolver is not None
+        job = resolver.find(step)
+        if job is None:
+            raise ConcurrentExecutionError("no intent to re-admit")
+        now = self._clock()
+        if job.lease_owner is not None and job.lease_until is not None and job.lease_until > now:
+            raise ConcurrentExecutionError("another worker owns this intent")
+        try:
+            job = resolver.change(job, lease_owner=uuid4().hex, lease_until=now + JOB_LEASE)
+        except JobConflictError as exc:
+            raise ConcurrentExecutionError("another worker took this intent") from exc
+
+        # First, under the lease: is this still an intent nothing was sent under, for this
+        # step's current action and generation, in a running run? If not, it is only read back.
+        step = self._steps.get(step.run_id, step.step_id)
+        if not resolver.readmissible(step, job):
+            return self.reconcile(step, owned=job)
+        # The history is confirmed, so from here a failed check may settle the intent unsent.
+        # Drift first: the resolver rightly refuses a drifted identity, so it settles directly.
+        if self._hash_drifted(step):
+            return self._settle_drift(step, job)
+        prior = sum(
+            1
+            for a in self._executions.attempts(step.run_id, step.step_id)
+            if a.idempotency_key == job.operation_key
+        )
+        decision = step.policy_decision or resolver.runs.get(step.run_id).decisions.get(
+            step.step_id
+        )
+        code: str | None = None
+        manifest: ToolManifest | None = None
+        impl: ToolImplementation | None = None
+        if prior >= self._retry.max_attempts:
+            code = "retries_exhausted"
+        elif self._clock() >= job.deadline:
+            code = "dispatch_deadline"
+        elif decision is None:
+            code = "invalid_policy_decision"
+        else:
+            assert step.action_hash is not None
+            try:
+                self._check_authorization(step, decision, step.action_hash, fresh_dispatch=True)
+            except ExecutionRefusedError as exc:
+                code = str(exc)
+        if code is None:
+            # Every check a fresh dispatch runs on the step itself, shared with `execute`.
+            code, manifest, impl = self._dispatch_refusal(step)
+        if code is not None:
+            job = self._settle(job, result={"outcome": "not_dispatched", "code": code})
+            return self.reconcile(step, owned=job)
+        assert manifest is not None and impl is not None and decision is not None
+        self._audit.record(
+            step.run_id,
+            "execution.readmitted",
+            ACTOR,
+            {"step_id": step.step_id, "operation_key": job.operation_key, "attempts": prior},
+        )
+        return self._dispatch(step, manifest, impl, decision, job, prior=prior)
+
+    def _dispatch_refusal(
+        self, step: StepRecord
+    ) -> tuple[str | None, ToolManifest | None, ToolImplementation | None]:
+        """The checks a fresh dispatch runs on the step itself, in `execute`'s order: prepare-only,
+        the manifest registered and not retired, the tool implemented, the arguments valid.
+        Returns the first failure's code, or None with the manifest and implementation."""
+        if (step.tool, step.tool_version) in self._prepare_only:
+            return "prepare_only", None, None
+        manifest = self._manifest_or_none(step)
+        if manifest is None:
+            return "tool_not_registered", None, None
+        if manifest.retired:
+            return "unsupported_tool_version", None, None
+        impl = self._tools.get(step.tool)
+        if impl is None:
+            return "tool_not_implemented", None, None
+        if self._args_invalid(manifest, step):
+            return "args_schema_invalid", None, None
+        return None, manifest, impl
+
+    def _settle_drift(self, step: StepRecord, job: MaintenanceJob) -> StepOutcome:
+        """Settle an intent whose step no longer hashes to its action. The resolver rightly
+        refuses to reconcile such an identity, so the owner settles it here: the result, then
+        the step failed (expecting its stored hash), then the audit, then continued."""
+        resolver = self.verification
+        assert resolver is not None
+        code = "stored_hash_drift"
+        job = self._settle(job, result={"outcome": "not_dispatched", "code": code})
+        self._move(step, StepStatus.EXECUTING, StepStatus.FAILED, error=code)
+        event = self._audit.record(
+            step.run_id,
+            "execution.refused",
+            ACTOR,
+            {"step_id": step.step_id, "reason": code, "operation_key": job.operation_key},
+            once=True,
+        )
+        self._settle(job, evidence_seq=event.seq, continued=True)
+        attempts = len(self._executions.attempts(step.run_id, step.step_id))
+        return StepOutcome(step.step_id, StepStatus.FAILED, attempts, error=code)
+
+    def _settle(self, job: MaintenanceJob, **updates: Any) -> MaintenanceJob:
+        """Every write that settles an intent is the owner's: conditional on the revision this
+        worker holds, so a lost lease or a takeover exits without writing anything (M39 D2)."""
+        assert self.verification is not None
+        try:
+            return self.verification.change(job, **updates)
+        except JobConflictError as exc:
+            raise ConcurrentExecutionError("this worker no longer owns the intent") from exc
+
+    def _dispatch(
+        self,
+        step: StepRecord,
+        manifest: ToolManifest,
+        impl: ToolImplementation,
+        decision: PolicyDecision,
+        job: MaintenanceJob,
+        *,
+        prior: int,
+    ) -> StepOutcome:
+        """Send under an owned intent. `prior` attempts were already made under its key (a
+        re-admission); the retry budget counts them, and new attempts are numbered after every
+        attempt the step has."""
+        assert self.verification is not None and step.action_hash is not None
+        history = self._executions.attempts(step.run_id, step.step_id)
+        attempts = prior
         while attempts < self._retry.max_attempts:
             # Each genuinely new invocation still needs live authorization. Readback does not.
             try:
-                self._check_authorization(step, decision, step.action_hash, fresh_dispatch=True)
-            except ExecutionRefusedError:
-                job = self.verification.change(
-                    job,
-                    result={
-                        "outcome": "not_dispatched",
-                        "code": "approval_missing",
-                    },
+                approval = self._check_authorization(
+                    step, decision, step.action_hash, fresh_dispatch=True
                 )
+            except ExecutionRefusedError:
+                job = self._settle(
+                    job, result={"outcome": "not_dispatched", "code": "approval_missing"}
+                )
+                return self.reconcile(step, owned=job)
+            # M39 D1: the people it stands on, read again. The result is the intent's, written
+            # first; the resolver then fails the step or, for an approver's loss, asks again.
+            refused = self._authority_refusal(step, manifest, approval)
+            if refused is not None:
+                job = self._settle(job, result={"outcome": "not_dispatched", "code": refused})
                 return self.reconcile(step, owned=job)
             # An expired or superseded dispatcher can only reconcile, never retry a write.
             try:
@@ -288,17 +451,15 @@ class Executor:
             if self._clock() >= job.deadline:
                 return self.reconcile(step, owned=job)
             attempts += 1
-            number = len(history) + attempts
+            number = len(history) + attempts - prior
             try:
-                self._executions.start(
-                    step.run_id,
-                    step.step_id,
-                    attempt=number,
-                    idempotency_key=job.operation_key,
-                    now=self._clock(),
-                )
+                refusal = self._admit_attempt(step, number, job.operation_key)
             except AttemptConflictError as exc:
                 raise ConcurrentExecutionError("attempt already started") from exc
+            if refusal is not None:
+                # Cancelled or ended: nothing under this intent is sent from here on.
+                job = self._settle(job, result={"outcome": "not_dispatched", "code": refusal})
+                return self.reconcile(step, owned=job)
             # Starting an attempt is a separate store call and may have stalled past the lease.
             try:
                 job = self.verification.renew_dispatch(step, job)
@@ -307,10 +468,9 @@ class Executor:
             # M22: conditions the target can't enforce, read last, just before sending.
             failed = self._check_conditions(step)
             if failed is not None:
-                self._close_failed(step, number, failed, retryable=False)
-                job = self.verification.change(
-                    job, result={"outcome": "not_dispatched", "code": failed}
-                )
+                # Settled before the attempt closes; the tool was never called.
+                job = self._settle(job, result={"outcome": "not_dispatched", "code": failed})
+                self._close_failed(step, number, failed, retryable=False, reached_target=False)
                 return self.reconcile(step, owned=job)
             try:
                 reply = impl(
@@ -320,41 +480,48 @@ class Executor:
                         step.step_id,
                         number,
                         job.operation_key,
+                        fence=self._fence(step, job),
                     ),
                 )
             except RecipientChanged:
                 # Commit the no-dispatch proof first. Recovery can close an unfinished attempt
                 # from this result, but must not infer non-dispatch from a missing target record.
-                job = self.verification.change(
+                job = self._settle(
                     job,
                     result={
                         "outcome": "recipient_changed",
                         "code": "recipient_changed",
                     },
                 )
-                self._close_failed(step, number, "recipient_changed", retryable=False)
+                self._close_failed(
+                    step, number, "recipient_changed", retryable=False, reached_target=False
+                )
                 return self.reconcile(step, owned=job)
             except ToolPreDispatchError as exc:
                 code = _error_code(exc)
+                if code == DISPATCH_FENCED:
+                    # The apply's own fence failed (D6): another worker owns the intent, or it's
+                    # past its lease. Record nothing; the intent's owner settles it.
+                    raise ConcurrentExecutionError("the apply's fence failed") from exc
                 if code in REFUSAL_CODES:
                     # Persist the refusal before closing the attempt or doing diagnostic IO.
-                    job = self.verification.refuse(step, job, code, exc.observations)
-                    self._close_failed(step, number, code, retryable=False)
+                    try:
+                        job = self.verification.refuse(step, job, code, exc.observations)
+                    except JobConflictError as conflict:
+                        raise ConcurrentExecutionError("lost the intent") from conflict
+                    self._close_failed(step, number, code, retryable=False, reached_target=False)
                     return self.reconcile(step, owned=job)
                 retryable = (
                     isinstance(exc, ToolTransientError) and attempts < self._retry.max_attempts
                 )
-                self._close_failed(step, number, _error_code(exc), retryable=retryable)
                 if retryable:
+                    self._close_failed(step, number, code, retryable=True, reached_target=False)
                     self._sleep(self._retry.delay(attempts))
                     continue
-                job = self.verification.change(
-                    job,
-                    result={
-                        "outcome": "not_dispatched",
-                        "code": _error_code(exc),
-                    },
-                )
+                # A permanent failure is settled before its attempt is closed (M39 D2), so after
+                # a crash it is either settled or its attempt is still open, never a retry.
+                job = self._settle(job, result={"outcome": "not_dispatched", "code": code})
+                self._close_failed(step, number, code, retryable=False, reached_target=False)
                 return self.reconcile(step, owned=job)
             except Exception as exc:
                 # Timeout/exception with possible acceptance is NOT a retryable write failure.
@@ -364,12 +531,12 @@ class Executor:
                 output = dict(reply)
                 output_hash = sha256_hex(canonical_json(output))
             except Exception:
-                job = self.verification.change(job, protocol_error="output_schema_invalid")
+                job = self._settle(job, protocol_error="output_schema_invalid")
                 self._close_failed(step, number, "output_schema_invalid", retryable=False)
                 return self.reconcile(step, owned=job)
             self._executions.save_output(step.run_id, step.step_id, output)
             if any(Draft202012Validator(manifest.output_schema).iter_errors(output)):
-                job = self.verification.change(job, protocol_error="output_schema_invalid")
+                job = self._settle(job, protocol_error="output_schema_invalid")
             self._executions.finish(
                 step.run_id,
                 step.step_id,
@@ -389,6 +556,7 @@ class Executor:
                 },
             )
             return self.reconcile(step, owned=job)
+        # Only a re-admission that starts with its budget spent gets here; `readmit` settles it.
         raise AssertionError("bounded dispatch loop must return")
 
     def _check_conditions(self, step: StepRecord) -> str | None:
@@ -423,16 +591,32 @@ class Executor:
         return failed
 
     def _recompute_hash(self, step: StepRecord) -> str:
-        recomputed = action_hash(
+        if self._hash_drifted(step):
+            self._refuse(step, "stored_hash_drift")
+        assert step.action_hash is not None
+        return step.action_hash
+
+    @staticmethod
+    def _hash_drifted(step: StepRecord) -> bool:
+        """The step's stored arguments no longer produce its stored action hash."""
+        return step.action_hash != action_hash(
             tool=step.tool,
             version=step.tool_version,
             resolved_args=step.resolved_args,
             run_id=step.run_id,
             step_id=step.step_id,
         )
-        if step.action_hash != recomputed:
-            self._refuse(step, "stored_hash_drift")
-        return recomputed
+
+    def _manifest_or_none(self, step: StepRecord) -> ToolManifest | None:
+        try:
+            return self._registry.get(step.tool, step.tool_version)
+        except RegistryError:
+            return None
+
+    @staticmethod
+    def _args_invalid(manifest: ToolManifest, step: StepRecord) -> bool:
+        validator = Draft202012Validator(manifest.input_schema)
+        return any(validator.iter_errors(step.resolved_args))
 
     def _check_authorization(
         self,
@@ -441,7 +625,9 @@ class Executor:
         recomputed: str,
         *,
         fresh_dispatch: bool = False,
-    ) -> None:
+    ) -> ApprovalRecord | None:
+        """Refuses unless the decision is this step's, validly signed, not a deny and, if it
+        needs approval, approved. Returns the authorizing approval, or None if none is needed."""
         if decision.step_id != step.step_id:
             self._refuse(step, "decision_for_other_step")
         try:
@@ -454,7 +640,7 @@ class Executor:
             # Resuming an execution already running under a valid approval may outlive its TTL.
             resuming = step.status is StepStatus.EXECUTING and not fresh_dispatch
             try:
-                self._approvals.require_approved(
+                return self._approvals.require_approved(
                     run_id=step.run_id,
                     step_id=step.step_id,
                     action_hash=recomputed,
@@ -462,6 +648,37 @@ class Executor:
                 )
             except ApprovalNotGrantedError:
                 self._refuse(step, "approval_missing")
+        return None
+
+    @staticmethod
+    def _fence(step: StepRecord, job: MaintenanceJob) -> Fence | None:
+        if job.lease_owner is None or job.action_hash is None:
+            return None
+        return Fence(job.job_id, job.lease_owner, step.authorization_generation, job.action_hash)
+
+    def _authority_refusal(
+        self, step: StepRecord, manifest: ToolManifest, approval: ApprovalRecord | None
+    ) -> str | None:
+        """D1's code if the requester or approver no longer holds, audited; else None."""
+        if self._authority is None:
+            return None
+        assert self.verification is not None
+        run = self.verification.runs.get(step.run_id)
+        refusal = self._authority.refusal(
+            run,
+            tool=step.tool,
+            required_roles=frozenset(manifest.required_roles),
+            approval=approval,
+        )
+        if refusal is None:
+            return None
+        self._audit.record(
+            step.run_id,
+            "authority.refused",
+            ACTOR,
+            {"step_id": step.step_id, "code": refusal.code, "person": refusal.person},
+        )
+        return refusal.code
 
     def _load_manifest(self, step: StepRecord) -> ToolManifest:
         try:
@@ -536,6 +753,9 @@ class Executor:
                 status="failed",
                 now=self._clock(),
                 error="lease_expired",
+                # A takeover proves nothing about the target (M39 D2): null, reconcile only.
+                reached_target=None,
+                retryable=None,
             )
         except AttemptConflictError:
             raise ConcurrentExecutionError("another worker took over first") from None
@@ -595,12 +815,11 @@ class Executor:
                 self._sleep(self._retry.delay(used))
             attempt = vetted + started + 1
             try:
-                self._executions.start(
-                    step.run_id, step.step_id, attempt=attempt, idempotency_key=key,
-                    now=self._clock(),
-                )  # fmt: skip
+                refusal = self._admit_attempt(step, attempt, key)
             except AttemptConflictError:
                 raise ConcurrentExecutionError("another worker started an attempt") from None
+            if refusal is not None:
+                return None, len(all_history), refusal  # cancelled, or the run has ended
             started += 1
 
             call = ToolCall(step.run_id, step.step_id, attempt, key)
@@ -608,15 +827,21 @@ class Executor:
                 output = dict(impl(step.resolved_args, call))
                 output_hash = sha256_hex(canonical_json(output))
             except RecipientChanged:
-                self._close_failed(step, attempt, "recipient_changed", retryable=False)
+                self._close_failed(
+                    step, attempt, "recipient_changed", retryable=False, reached_target=False
+                )
                 return None, attempt, "recipient_changed"
             except ToolTransientError as exc:
                 error = _error_code(exc)
-                self._close_failed(step, attempt, error, retryable=True)
+                self._close_failed(
+                    step, attempt, error, retryable=True, reached_target=_proven_unsent(exc)
+                )
                 continue
             except Exception as exc:  # noqa: BLE001 - any tool failure is a permanent failure
                 error = _error_code(exc)
-                self._close_failed(step, attempt, error, retryable=False)
+                self._close_failed(
+                    step, attempt, error, retryable=False, reached_target=_proven_unsent(exc)
+                )
                 return None, attempt, error
 
             self._executions.save_output(step.run_id, step.step_id, output)
@@ -632,10 +857,36 @@ class Executor:
             )
             return output, attempt, None
 
-    def _close_failed(self, step: StepRecord, attempt: int, code: str, *, retryable: bool) -> None:
+    def _admit_attempt(self, step: StepRecord, attempt: int, key: str) -> str | None:
+        """Start an attempt as an admission (D7). The refusal's reason, starting nothing, when
+        a cancel is registered or the run has ended (D5); else None."""
+        refusal, _ = admit(
+            self.gate,
+            self.refused,
+            step.run_id,
+            "attempt",
+            lambda: self._executions.start(
+                step.run_id, step.step_id, attempt=attempt, idempotency_key=key, now=self._clock()
+            ),
+            step=step.step_id,
+            attempt=attempt,
+        )
+        return refusal
+
+    def _close_failed(
+        self,
+        step: StepRecord,
+        attempt: int,
+        code: str,
+        *,
+        retryable: bool,
+        reached_target: bool | None = None,
+    ) -> None:
+        """Close a failed attempt with its proof (M39 D2): `reached_target` False only where the
+        target provably wasn't reached, else null; `retryable` as the audit reports it."""
         self._executions.finish(
             step.run_id, step.step_id, attempt=attempt, status="failed", now=self._clock(),
-            error=code,
+            error=code, reached_target=reached_target, retryable=retryable,
         )  # fmt: skip
         self._audit.record(
             step.run_id,

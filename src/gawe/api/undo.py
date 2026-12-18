@@ -21,6 +21,7 @@ from gawe.core.undo import (
     legacy_restore_version,
     reversal_key,
     reversal_run_id,
+    undo_identity,
 )
 from gawe.core.verification import VerificationResolver
 from gawe.engine.orchestrator import Orchestrator
@@ -99,14 +100,17 @@ class UndoRuns:
                 records = self.r.undo.for_run(run.tenant_id, run.run_id)
             except Exception as exc:
                 raise UndoRefused("undo_unavailable") from exc
-            record = next(
-                (
-                    v
-                    for v in records
-                    if v.step_id == step.step_id and v.action_hash == step.action_hash
-                ),
-                None,
+            # The record of the step's current authorization (M39 D5): a refused generation's
+            # record never stands in for the one that was sent.
+            assert step.action_hash is not None
+            current = undo_identity(
+                run.tenant_id,
+                run.run_id,
+                step.step_id,
+                step.action_hash,
+                step.authorization_generation,
             )
+            record = next((v for v in records if v.undo_id == current), None)
             if not is_undo and (record is None or record.state in {"pending", "unavailable"}):
                 raise UndoRefused("undo_unavailable")
             if record is not None and (
@@ -244,14 +248,24 @@ class UndoRuns:
         self.finished(run)
         return "continued" if run.status in RUN_TERMINAL else "still_waiting"
 
-    def finished(self, run: RunRecord) -> None:
+    def finished(self, run: RunRecord) -> bool:
+        """Settle the undo record and report the original step, once, when the undo run ends.
+
+        M39 D7: while the restore's intent has no result (the run was cancelled with the
+        restore awaiting read-back), nothing is settled and False defers finishing. The
+        read-back that settles the restore arms the record (`used` on agreement) and its
+        continuation finishes the run, reporting `step.undone` or `step.undo_failed` then."""
         if run.profile != "undo" or run.status not in RUN_TERMINAL or run.plan is None:
-            return
+            return True
         record = self.r.undo.get(run.tenant_id, run.plan.steps[0].args["undo_id"])
         if record is None:
             raise ValueError("undo record missing")
         try:
             step = self.r.steps.get(run.run_id, "restore")
+            if record.state == "requested" and step.action_hash is not None:
+                intent = self.r.find(step)
+                if intent is not None and intent.result is None:
+                    return False
         except StepNotFoundError:
             # A user may cancel the new run before the driver materializes its trusted plan.
             planned = run.plan.steps[0]
@@ -308,3 +322,4 @@ class UndoRuns:
                 lease_owner=None,
                 lease_until=None,
             )
+        return True

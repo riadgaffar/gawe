@@ -16,19 +16,33 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
-from gawe.core.records import UNCHECKED_ACTION_HASH, StaleStateError, StepNotFoundError, StepRecord
+from gawe.core.records import (
+    UNCHECKED_ACTION_HASH,
+    StaleStateError,
+    StepNotFoundError,
+    StepRecord,
+    check_generation,
+)
 from gawe.core.statemachine import StepStatus, check_step_transition
 from gawe.db.bind import Bind, connection_for
 
 _UPDATABLE = frozenset(
-    {"action_hash", "error", "resolved_args", "preparation", "policy_decision", "handoff"}
+    {
+        "action_hash",
+        "error",
+        "resolved_args",
+        "preparation",
+        "policy_decision",
+        "handoff",
+        "authorization_generation",
+    }
 )
 _UNIQUE_VIOLATION = "23505"
 
 _COLUMNS = (
     "CAST(s.run_id AS text) AS run_id, s.step_key, s.tool_name, s.tool_version, s.args_template, "
     "s.resolved_args, s.action_hash, s.depends_on, s.status, s.error, "
-    "s.preparation, s.policy_decision, s.handoff"
+    "s.preparation, s.policy_decision, s.handoff, s.authorization_generation"
 )
 # Steps of the run's current plan only.
 _CURRENT = (
@@ -55,16 +69,18 @@ _PLAN = text(
 )
 _INSERT = text(
     "INSERT INTO steps (run_id, plan_id, step_key, tool_name, tool_version, args_template, "
-    "resolved_args, action_hash, depends_on, status, error, preparation, policy_decision) "
+    "resolved_args, action_hash, depends_on, status, error, preparation, policy_decision, "
+    "authorization_generation) "
     "VALUES (CAST(:run_id AS uuid), CAST(:plan_id AS uuid), :step_key, :tool, :version, "
     "CAST(:args_template AS jsonb), CAST(:resolved_args AS jsonb), :action_hash, :depends_on, "
-    ":status, :error, CAST(:preparation AS jsonb), CAST(:policy_decision AS jsonb))"
+    ":status, :error, CAST(:preparation AS jsonb), CAST(:policy_decision AS jsonb), "
+    ":generation)"
 )
 _UPDATE = text(
     "UPDATE steps SET status = :to, action_hash = :action_hash, error = :error, "
     "resolved_args = CAST(:resolved_args AS jsonb), preparation = CAST(:preparation AS jsonb), "
     "policy_decision = CAST(:policy_decision AS jsonb), handoff = CAST(:handoff AS jsonb), "
-    "updated_at = now() "
+    "authorization_generation = :generation, updated_at = now() "
     "WHERE id = CAST(:id AS uuid) AND status = :expected"
 )
 
@@ -88,6 +104,7 @@ def _to_record(row: Any) -> StepRecord:
         preparation=row["preparation"],
         policy_decision=row["policy_decision"],
         handoff=row["handoff"],
+        authorization_generation=row["authorization_generation"],
     )
 
 
@@ -118,6 +135,7 @@ class PostgresStepStore:
                 "policy_decision": _dumps(step.policy_decision.model_dump())
                 if step.policy_decision
                 else None,
+                "generation": step.authorization_generation,
             }
             try:
                 with conn.begin_nested():
@@ -175,6 +193,7 @@ class PostgresStepStore:
                 )
             # Same model validation as the in-memory store (e.g. a hash is required past policy).
             changed = StepRecord(**{**current.model_dump(), **updates, "status": to})
+            check_generation(current, changed)
             result = conn.execute(
                 _UPDATE,
                 {
@@ -191,6 +210,7 @@ class PostgresStepStore:
                     "handoff": _dumps(changed.handoff.model_dump(mode="json"))
                     if changed.handoff
                     else None,
+                    "generation": changed.authorization_generation,
                 },
             )
             if result.rowcount != 1:

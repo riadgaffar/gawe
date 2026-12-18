@@ -29,7 +29,8 @@ _CURRENT_STEP = (
 _STEP_ID = text(f"SELECT s.id {_CURRENT_STEP}")
 _ATTEMPTS = text(
     "SELECT CAST(s.run_id AS text) AS run_id, s.step_key AS step_id, e.attempt, "
-    "e.idempotency_key, e.status, e.error, e.output_hash, e.started_at, e.finished_at "
+    "e.idempotency_key, e.status, e.error, e.output_hash, e.started_at, e.finished_at, "
+    "e.reached_target, e.retryable "
     "FROM executions e JOIN steps s ON s.id = e.step_id "
     "JOIN runs r ON r.id = s.run_id "
     "JOIN plans p ON p.id = s.plan_id AND p.version = r.current_plan_version "
@@ -44,7 +45,7 @@ _START = text(
 )
 _FINISH = text(
     "UPDATE executions SET status = :status, finished_at = :now, error = :error, "
-    "output_hash = :output_hash "
+    "output_hash = :output_hash, reached_target = :reached_target, retryable = :retryable "
     "WHERE step_id = CAST(:step_id AS uuid) AND attempt = :attempt AND status = 'started' "
     "RETURNING idempotency_key, started_at"
 )
@@ -116,7 +117,22 @@ class PostgresExecutionStore:
         now: datetime,
         error: str | None = None,
         output_hash: str | None = None,
+        reached_target: bool | None = None,
+        retryable: bool | None = None,
     ) -> ExecutionRecord:
+        closed = ExecutionRecord(  # validated before the write, as the in-memory store does
+            run_id=run_id,
+            step_id=step_id,
+            attempt=attempt,
+            idempotency_key="pending",
+            status=status,
+            error=error,
+            output_hash=output_hash,
+            started_at=now,
+            finished_at=now,
+            reached_target=reached_target,
+            retryable=retryable,
+        )
         with connection_for(self._bind) as conn:
             sid = self._step_id(conn, run_id, step_id)
             row = (
@@ -129,6 +145,8 @@ class PostgresExecutionStore:
                         "now": now,
                         "error": error,
                         "output_hash": output_hash,
+                        "reached_target": reached_target,
+                        "retryable": retryable,
                     },
                 )
                 .mappings()
@@ -136,16 +154,8 @@ class PostgresExecutionStore:
             )
         if row is None:
             raise AttemptConflictError(f"attempt {attempt} is not in progress")
-        return ExecutionRecord(
-            run_id=run_id,
-            step_id=step_id,
-            attempt=attempt,
-            idempotency_key=row["idempotency_key"],
-            status=status,
-            error=error,
-            output_hash=output_hash,
-            started_at=row["started_at"],
-            finished_at=now,
+        return closed.model_copy(
+            update={"idempotency_key": row["idempotency_key"], "started_at": row["started_at"]}
         )
 
     def save_output(self, run_id: str, step_id: str, output: Mapping[str, Any]) -> None:

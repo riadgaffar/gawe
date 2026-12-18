@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -22,7 +23,10 @@ from gawe.auth.people_changes import (
     propose,
     run_id_for,
 )
+from gawe.core.governed import Fence
+from gawe.db.maintenance_store import PostgresMaintenanceStore
 from gawe.db.people_changes_store import PostgresPeopleChanges, members
+from tests.fixtures.fenced import OWNER, fenced_intent
 
 GRANTABLE = sorted(ENGINE_ROLES | {"legal_reviewer"})
 HASH = "c" * 64
@@ -57,6 +61,47 @@ class Tenant:
 
     def email(self, name: str) -> str:
         return f"{name}@{self.id[:8]}.test"
+
+
+def apply(engine: Any, store: PostgresPeopleChanges, change_id: str) -> int:
+    """Applies a change as GAWE does (M39 D6): a run-backed one under its run's write intent,
+    its lease held (the fixture's), an immediate one by its id alone."""
+    with engine.connect() as conn:
+        run_id, exists = conn.execute(
+            text(
+                "SELECT CAST(c.run_id AS text), r.id IS NOT NULL FROM people_changes c "
+                "LEFT JOIN runs r ON r.id = c.run_id WHERE c.id = CAST(:id AS uuid)"
+            ),
+            {"id": change_id},
+        ).one()
+    if run_id is None:
+        return store.apply_immediate(change_id)
+    now = datetime.now(UTC)
+    if not exists:  # no run, so no step and no intent: the function says which is missing
+        return store.apply(change_id, fence=Fence("0" * 64, OWNER, 0, HASH), clock=lambda: now)
+    tenant = store_tenant(engine, change_id)
+    fence = fenced_intent(
+        PostgresMaintenanceStore(engine),
+        tenant_id=tenant,
+        run_id=run_id,
+        now=now,
+        action_hash=HASH,
+        tool="gawe.people.apply",
+    )
+    return store.apply(change_id, fence=fence, clock=lambda: datetime.now(UTC))
+
+
+def store_tenant(engine: Any, change_id: str) -> str:
+    with engine.connect() as conn:
+        return str(
+            conn.execute(
+                text(
+                    "SELECT CAST(tenant_id AS text) FROM people_changes "
+                    "WHERE id = CAST(:id AS uuid)"
+                ),
+                {"id": change_id},
+            ).scalar_one()
+        )
 
 
 def make_tenant(
@@ -317,10 +362,10 @@ def test_an_immediate_removal_applies_and_returns_the_new_revision(
         t.id, t["adm"], ChangeRequest("roles", t["tgt"], remove=("case_manager",))
     )
     before = revision(engine, t["tgt"])
-    assert store.apply(change.id) == before + 1
+    assert apply(engine, store, change.id) == before + 1
     applied = store.get(t.id, change.id)
     assert applied is not None and applied.state == "applied" and applied.approval_id is None
-    refused("already_applied", lambda: store.apply(change.id))
+    refused("already_applied", lambda: apply(engine, store, change.id))
 
 
 def test_an_approved_grant_applies(engine: Any, store: PostgresPeopleChanges) -> None:
@@ -328,9 +373,9 @@ def test_an_approved_grant_applies(engine: Any, store: PostgresPeopleChanges) ->
     change, _ = store.propose(
         t.id, t["adm"], ChangeRequest("roles", t["tgt"], add=("legal_reviewer",))
     )
-    refused("approval_missing", lambda: store.apply(change.id))
+    refused("approval_missing", lambda: apply(engine, store, change.id))
     approve(engine, change, t["sec"])
-    store.apply(change.id)
+    apply(engine, store, change.id)
     with engine.connect() as conn:
         assert {m.user_id: m for m in members(conn, t.id)}[t["tgt"]].roles == {
             "case_manager",
@@ -412,7 +457,7 @@ def test_the_python_checks_and_the_function_agree(
     change_id = record(engine, t, kind, subject, add=add, remove=remove, proposer=proposer)
     if decider is not None:
         approve(engine, change_id, t[decider])
-    refused(code, lambda: store.apply(change_id))
+    refused(code, lambda: apply(engine, store, change_id))
     left = store.get(t.id, change_id)
     assert left is not None and left.state == "proposed"
 
@@ -467,7 +512,7 @@ def test_two_admins_disabling_two_security_admins_at_once(
         engine,
         "SELECT apply_people_change(CAST(:id AS uuid))",
         {"id": first.id},
-        lambda: store.apply(second.id),
+        lambda: apply(engine, store, second.id),
     )
     error = result.get("error")
     assert isinstance(error, PeopleChangeRefused) and error.code == "no_governing_pair"
@@ -508,7 +553,7 @@ def test_a_first_sign_in_racing_a_pending_change_supersedes_it(
         engine,
         "UPDATE users SET status = 'active' WHERE id = CAST(:u AS uuid)",
         {"u": t["inv"]},
-        lambda: store.apply(change.id),
+        lambda: apply(engine, store, change.id),
     )
     error = result.get("error")
     assert isinstance(error, PeopleChangeRefused) and error.code == "person_changed"

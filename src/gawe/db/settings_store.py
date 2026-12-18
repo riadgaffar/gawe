@@ -3,13 +3,14 @@ version's values and any state change outside proposed -> active | rejected | su
 active -> retired; these methods check the same rules first, so a refusal has a clear code."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Literal
 
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import DBAPIError
 
+from gawe.core.governed import DISPATCH_FENCED, Authorize, Fence, fence_holds
 from gawe.core.settings_versions import (
     SettingsConflictError,
     SettingsVersion,
@@ -17,6 +18,7 @@ from gawe.core.settings_versions import (
     settings_hash,
 )
 from gawe.db.bind import Bind, connection_for
+from gawe.db.maintenance_store import lock_job
 
 _UNIQUE_VIOLATION = "23505"
 _COLUMNS = (
@@ -26,6 +28,14 @@ _COLUMNS = (
     "created_at, decided_at"
 )
 _WHERE = "tenant_id = CAST(:tenant AS uuid) AND app = :app"
+
+
+def _lock_tenant(conn: Any, tenant_id: str) -> None:
+    """The tenant lock every people change takes first (M33 D4), so a role change and an
+    activation are ordered: one waits for the other (M39 D6)."""
+    conn.execute(text("SELECT people_lock_tenant(CAST(:t AS uuid))"), {"t": tenant_id})
+
+
 _INSERT = text(
     "INSERT INTO tenant_settings_versions (tenant_id, app, version, state, settings, "
     "settings_sha256, base_version, proposed_by, dry_run, created_at) VALUES "
@@ -222,14 +232,32 @@ class PostgresSettingsVersionStore:
         )
 
     def activate(
-        self, tenant_id: str, app: str, version: int, *, decided_by: str, now: datetime
+        self,
+        tenant_id: str,
+        app: str,
+        version: int,
+        *,
+        fence: Fence,
+        clock: Callable[[], datetime],
+        authorize: Authorize,
     ) -> SettingsVersion:
         with connection_for(self._bind) as conn:
+            # The tenant lock, then the intent's, then the time: a worker can wait on either
+            # for longer than its lease, so a time read earlier would be stale (D6).
+            _lock_tenant(conn, tenant_id)
+            job = lock_job(conn, fence.job_id)
+            if not fence_holds(job, fence, clock()):
+                raise SettingsConflictError(DISPATCH_FENCED, "the apply's intent moved on")
             new = self._found(conn, tenant_id, app, version)
             if new.state == "active":
                 return new
             if new.state != "proposed":
                 raise SettingsConflictError("not_proposed", f"version {version} is {new.state}")
+            # People are read on their own connections: a people change takes the tenant lock
+            # this transaction holds, so none commits between this read and the activation.
+            refused, approver = authorize()
+            if refused is not None:
+                raise SettingsConflictError(refused, "refused when applied")
             assert new.base_version is not None
             base = self._found(conn, tenant_id, app, new.base_version)
             if base.state != "active":
@@ -237,8 +265,14 @@ class PostgresSettingsVersionStore:
                     "base_moved", f"version {new.base_version} is no longer active"
                 )
             self._set_state(conn, base, "retired", None, None)
-            self._set_state(conn, new, "active", decided_by, now)
+            self._set_state(conn, new, "active", approver, clock())
             return self._found(conn, tenant_id, app, version)
+
+    def read_locked(self, tenant_id: str, app: str, version: int) -> SettingsVersion | None:
+        with connection_for(self._bind) as conn:
+            _lock_tenant(conn, tenant_id)
+            row = self._one(conn, tenant_id, app, version, lock=False)
+            return None if row is None else _version(row)
 
     def settle(
         self,

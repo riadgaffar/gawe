@@ -20,12 +20,15 @@ from typing import Any
 from gawe.api.auth import Identity
 from gawe.api.errors import BadRequestError, ForbiddenError
 from gawe.connectors.base import ConnectorError
-from gawe.core.approvals import ApprovalStore
+from gawe.core.approvals import ApprovalStore, latest_request
+from gawe.core.authority import AuthorityCheck
 from gawe.core.executor import ToolCall, ToolImplementation
+from gawe.core.governed import DISPATCH_FENCED, FENCE_REQUIRED, NOT_APPLIED
 from gawe.core.models import Plan, PlanStep, ToolManifest
 from gawe.core.preparation import PreparationError, PreparedAction
 from gawe.core.readback import ReadbackResult
 from gawe.core.records import StepNotFoundError, StepStore
+from gawe.core.refusals import GOVERNED_REFUSALS
 from gawe.core.runs import RunNotFoundError, RunRecord, RunStore
 from gawe.core.settings_versions import (
     SettingsConflictError,
@@ -126,6 +129,9 @@ class SettingsChanges:
         self.clock = clock
         # The dry run (S3), set by the engine once policy is built; a proposal saves its result.
         self.dry_run: Callable[[str, Mapping[str, Any]], dict[str, Any]] | None = None
+        # M39 D6: who still holds authority, read again inside the activation's locks. None
+        # (nobody signs in) checks the approval only.
+        self.authority: AuthorityCheck | None = None
 
     # -- the bundle's parts -------------------------------------------------------------------
 
@@ -134,17 +140,22 @@ class SettingsChanges:
             proposal = self._proposal(args)
             if proposal is None:
                 raise ConnectorError("settings_not_found")
+            if call.fence is None:
+                raise ConnectorError(FENCE_REQUIRED)
             try:
                 active = self.store.activate(
                     args["tenant_id"],
                     args["app"],
                     args["version"],
-                    decided_by=self._approver(call),
-                    now=self.clock(),
+                    fence=call.fence,
+                    clock=self.clock,
+                    authorize=lambda: self._authorize(call),
                 )
             except SettingsConflictError as exc:
                 if exc.code == "base_moved":
                     raise ConnectorError("record_changed") from exc
+                if exc.code == DISPATCH_FENCED or exc.code in GOVERNED_REFUSALS:
+                    raise ConnectorError(exc.code) from exc
                 raise ConnectorError(f"settings_{exc.code}") from exc
             return {
                 "app": active.app,
@@ -196,9 +207,20 @@ class SettingsChanges:
                 "applied": True,
                 "settings_sha256": args["settings_sha256"],
             }
-            found = self._proposal(args)
+            # Under the tenant lock: an activation that held it has committed or rolled back,
+            # and once recovery owns the intent no earlier worker's activation can commit (D6).
+            found = self.store.read_locked(args["tenant_id"], args["app"], args["version"])
             if found is None:
                 return ReadbackResult("unavailable", expected=expected)
+            if found.state == "proposed":
+                observed = {
+                    "version": found.version,
+                    "applied": False,
+                    "settings_sha256": found.settings_sha256,
+                }
+                return ReadbackResult(
+                    "disagreement", expected=expected, observed=observed, code=NOT_APPLIED
+                )
             # Retired means it was active and a later change replaced it: the write happened.
             observed = {
                 "version": found.version,
@@ -206,7 +228,21 @@ class SettingsChanges:
                 "settings_sha256": found.settings_sha256,
             }
             if observed == expected:
-                return ReadbackResult("agreement", expected=expected, observed=observed)
+                # The activation's own output, rebuilt from the target, for a reply lost in a
+                # crash after the commit; the people adapter does the same (D6).
+                output = {
+                    "app": found.app,
+                    "version": found.version,
+                    "state": "active",
+                    "settings_sha256": found.settings_sha256,
+                }
+                return ReadbackResult(
+                    "agreement",
+                    expected=expected,
+                    observed=observed,
+                    output=output,
+                    code="readback_agreed",
+                )
             return ReadbackResult("disagreement", expected=expected, observed=observed)
 
         return read
@@ -214,17 +250,31 @@ class SettingsChanges:
     def _proposal(self, args: Mapping[str, Any]) -> SettingsVersion | None:
         return self.store.get(args["tenant_id"], args["app"], args["version"])
 
-    def _approver(self, call: ToolCall) -> str:
-        approved = [
-            r
-            for r in self.approvals.for_step(call.run_id, call.step_id)
-            if r.decision == "approved" and r.decided_by
-        ]
-        if not approved:
-            raise ConnectorError("settings_not_approved")
-        decided = max(approved, key=lambda r: r.decided_at or r.requested_at)
-        assert decided.decided_by is not None
-        return decided.decided_by
+    def _authorize(self, call: ToolCall) -> tuple[str | None, str]:
+        """Inside the activation's locks (D6): the latest request for the action, approved and
+        not voided, and both people read again, by D1's precedence. Returns the refusal code
+        or None, and who approved."""
+        assert call.fence is not None
+        latest = latest_request(
+            self.approvals.for_step(call.run_id, call.step_id), call.fence.action_hash
+        )
+        if (
+            latest is None
+            or latest.decision != "approved"
+            or latest.voided_at is not None
+            or not latest.decided_by
+        ):
+            raise SettingsConflictError("not_approved", "the latest request isn't approved")
+        if self.authority is not None and self.runs is not None:
+            refused = self.authority.refusal(
+                self.runs.get(call.run_id),
+                tool=TOOL,
+                required_roles=frozenset(MANIFEST.required_roles),
+                approval=latest,
+            )
+            if refused is not None:
+                return refused.code, latest.decided_by
+        return None, latest.decided_by
 
     # -- runs ---------------------------------------------------------------------------------
 
@@ -335,19 +385,23 @@ class SettingsChanges:
             )
         return settled
 
-    def finished(self, run: RunRecord) -> None:
-        """Settle the run's proposal when the run ends."""
+    def finished(self, run: RunRecord) -> bool:
+        """Settle the run's proposal when the run ends. True once settled or nothing to settle;
+        False while the activation is still being read back (M39 D7), so the run isn't marked
+        finished before its outcome is known."""
         if run.profile != PROFILE or run.status not in RUN_TERMINAL:
-            return
+            return True
         proposal = self._proposal_of(run)
         if proposal is None or proposal.state != "proposed":
-            return
+            return True
         try:
             step = self.steps.get(run.run_id, STEP_ID)
         except StepNotFoundError:
             step = None
         if step is not None and step.status is StepStatus.SUCCEEDED:
-            return  # applied: activation already made it active
+            return True  # applied: activation already made it active
+        if step is not None and step.status is StepStatus.AWAITING_READBACK:
+            return False  # sent; its read-back decides, and finishes the run then
         state = "superseded" if step is not None and step.error == "record_changed" else "rejected"
         decided_by = None
         if step is not None:
@@ -363,3 +417,4 @@ class SettingsChanges:
             decided_by=decided_by,
             now=self.clock(),
         )
+        return True

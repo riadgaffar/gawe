@@ -21,6 +21,7 @@ from typing import Any, Protocol
 
 from gawe.api.people import PeopleDirectory, Person
 from gawe.auth.names import check_name
+from gawe.core.authority import TokenAuthority
 
 MIN_TOKEN_CHARS = 32
 
@@ -120,6 +121,12 @@ class TokenAuthenticator:
 
     def recheck(self, who: Identity, token: str | None) -> bool:
         return True
+
+    def authority(self) -> TokenAuthority:
+        """M39 D1's reader for token mode: each user's roles from the file, always active."""
+        return TokenAuthority(
+            {(i.tenant_id, i.user_id): i.roles for i in self._identities.values()}
+        )
 
 
 def people_from_entries(items: list[dict[str, Any]]) -> PeopleDirectory:

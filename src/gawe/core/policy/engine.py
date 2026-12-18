@@ -15,6 +15,10 @@ rejections carry no checks.
 
 A decision names one approver role. If matching needs_approval rules name different roles, the
 engine denies (engine.conflicting_approvers) instead of guessing; that is a policy bug to fix.
+
+After an approver loses authority (M39 D4), the decision made again is always a human approval:
+an `allow` is sealed as `needs_approval` from the voided approval's role, with the rule id
+`engine.reapproval_floor` first. A deny stays a deny, and needs_approval keeps the rules' role.
 """
 
 from collections.abc import Sequence
@@ -32,6 +36,7 @@ from gawe.core.policy.rules import (
 )
 from gawe.core.policy.signing import PolicySigner
 
+REAPPROVAL_FLOOR = "engine.reapproval_floor"
 _RANK: dict[PolicyOutcome, int] = {"allow": 0, "needs_approval": 1, "deny": 2}
 
 
@@ -112,4 +117,11 @@ class RuleEngine:
                     "matching rules require different approver roles",
                 )
             approver = next(iter(roles))
+        if outcome == "allow" and ctx.reapproval_role:
+            return seal(
+                "needs_approval",
+                [REAPPROVAL_FLOOR, *rule_ids],
+                "asked again: the earlier approver no longer holds authority",
+                ctx.reapproval_role,
+            )
         return seal(outcome, rule_ids, reason, approver)

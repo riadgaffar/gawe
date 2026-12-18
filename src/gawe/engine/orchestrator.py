@@ -17,9 +17,17 @@ that can no longer run are failed with a reason rather than left dangling.
 Audit events and telemetry carry ids, hashes and status codes only, never prompts, document text,
 tool arguments or outputs.
 
-`on_finished` is called when a run ends and after new post-terminal verification evidence
-is appended. It follows the last audit event (after open
-approvals are closed), which is where the audit head gets anchored. It can never fail the run.
+Ending a run (M39 D7) is several writes, in this order: the run's open approvals are closed,
+the run turns terminal, the required completion bookkeeping runs (`settle_finished`: settling
+a governed proposal or an undo record), and `finalized_at` is set last. A run is **finished**
+only once that mark is set. A crash or a failing hook between them leaves a terminal run
+without the mark, which the next `advance` (the `run_finish` sweep, startup recovery) finishes:
+every part is idempotent. `settle_finished` returns False to defer, as an undo does while its
+restore is still being read back; the read-back's continuation finishes the run then.
+
+`on_finished` is best-effort evidence (anchoring the audit head): called once the run ends and
+after new post-terminal verification evidence is appended, after the last audit event. It can
+never fail or hold up the run.
 """
 
 import contextlib
@@ -34,6 +42,17 @@ from jsonschema import Draft202012Validator
 
 from gawe.core.approvals import ApprovalAlreadyOpenError, ApprovalService
 from gawe.core.audit import AuditLog
+from gawe.core.authority import RUN_ENDING
+from gawe.core.cancel import (
+    CANCELLED,
+    CancelGate,
+    CancelOutcome,
+    InMemoryCancelGate,
+    admit,
+    cancel_outcome,
+    refusal,
+    run_key,
+)
 from gawe.core.canonical import canonical_json, sha256_hex
 from gawe.core.executor import ConcurrentExecutionError, ExecutionRefusedError, Executor
 from gawe.core.history import HISTORY_VARIABLE, History, HistoryRead
@@ -88,10 +107,6 @@ class HandoffError(Exception):
     """A hand-off mark was refused; the message is a short code."""
 
 
-class RunBusyError(Exception):
-    """The run cannot be changed right now (a step is mid-execution)."""
-
-
 class PlanningUnavailableError(Exception):
     """This orchestrator was built without a planner (maintenance-only process)."""
 
@@ -119,6 +134,7 @@ class Orchestrator:
         preparers: Mapping[tuple[str, str], Preparer] | None = None,
         action_variables: Mapping[tuple[str, str], ActionVariables] | None = None,
         on_finished: Callable[[RunRecord], object] | None = None,
+        settle_finished: Callable[[RunRecord], bool] | None = None,
         clock: Callable[[], datetime] = _utc_now,
         prepare_only: Mapping[tuple[str, str], str] | None = None,
         history: History | None = None,
@@ -126,7 +142,11 @@ class Orchestrator:
         trusted_plans: Mapping[str, Callable[[RunRecord], Plan]] | None = None,
         source_arguments: Mapping[str, str] | None = None,
         source_mismatch_code: str = "wrong_source",
+        gate: CancelGate | None = None,
     ) -> None:
+        # M39 D7: registration takes it exclusively; admissions, decisions and terminal
+        # transitions shared. The executor's attempts and the approval service share it.
+        self._gate: CancelGate = gate if gate is not None else InMemoryCancelGate()
         # M30: profiles whose one plan the server writes (a settings change), never a model.
         self._trusted_plans = dict(trusted_plans or {})
         self._source_arguments = dict(source_arguments or {})
@@ -150,6 +170,7 @@ class Orchestrator:
         self._preparers = dict(preparers or {})
         self._action_variables = dict(action_variables or {})
         self._on_finished = on_finished
+        self._settle_finished = settle_finished
         self._clock = clock
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -225,83 +246,186 @@ class Orchestrator:
     def advance(self, run_id: str) -> RunRecord:
         lock = self._lock_for(run_id)
         if not lock.acquire(blocking=False):
-            return self._runs.get(run_id)  # another driver is already advancing this run
+            # Another driver is already advancing this run; its own release checks for a cancel.
+            return self._runs.get(run_id)
         try:
-            with self._telemetry.span("gawe.run.advance", run_id=run_id) as span:
-                run = self._runs.get(run_id)
-                reconciled = False
-                if run.status not in {RunStatus.CREATED, RunStatus.PLANNING}:
-                    # Also finish a result whose worker died before step/audit/run bookkeeping.
-                    reconciled = self._reconcile_pending(run)
-                if run.status in {RunStatus.WAITING_VERIFICATION, *_RUN_TERMINAL}:
-                    if run.status in _RUN_TERMINAL:
-                        if reconciled:
-                            self._notify_finished(run)
-                        if self._executor.verification:
-                            self._executor.verification.acknowledge(run_id)
-                        return run
-                    run = self._settle(run)
-                    if run.status is RunStatus.WAITING_VERIFICATION:
-                        if self._executor.verification:
-                            self._executor.verification.acknowledge(run_id)
-                        return run
-                if run.status in (RunStatus.CREATED, RunStatus.PLANNING):
-                    run = self._plan(run)
-                if run.status in (
-                    RunStatus.RUNNING,
-                    RunStatus.PAUSED_FOR_APPROVAL,
-                    RunStatus.WAITING_FOR_PERSON,
-                ):
-                    run = self._execute(run)
-                span.set("status", run.status.value)
-                if self._executor.verification:
-                    self._executor.verification.acknowledge(run_id)
-                return run
-        except StaleRunError:
-            return self._runs.get(run_id)  # another driver settled this run first
-        finally:
-            lock.release()
+            with contextlib.suppress(StaleRunError):  # another driver settled this run first
+                self._advance(run_id)
+        except BaseException:
+            lock.release()  # a crash: the next advance finishes any cancel on entry
+            raise
+        return self._release(run_id, lock)
 
-    def cancel(self, run_id: str, *, by: str) -> RunRecord:
-        with self._lock_for(run_id):
+    def _advance(self, run_id: str) -> RunRecord:
+        with self._telemetry.span("gawe.run.advance", run_id=run_id) as span:
             run = self._runs.get(run_id)
-            if run.status in _RUN_TERMINAL:
+            reconciled = False
+            if run.status not in {RunStatus.CREATED, RunStatus.PLANNING}:
+                # Also finish a result whose worker died before step/audit/run bookkeeping.
+                reconciled = self._reconcile_pending(run)
+            if run.status in {RunStatus.WAITING_VERIFICATION, *_RUN_TERMINAL}:
+                if run.status in _RUN_TERMINAL:
+                    if run.finalized_at is None:
+                        run = self._finalize(run)  # a crash or a deferral left it unfinished
+                    elif reconciled:
+                        self._notify_finished(run)
+                    if self._executor.verification:
+                        self._executor.verification.acknowledge(run_id)
+                    return run
+                run = self._settle(run)
+                if run.status is RunStatus.WAITING_VERIFICATION:
+                    if self._executor.verification:
+                        self._executor.verification.acknowledge(run_id)
+                    return run
+            if run.cancel_requested_at is not None and run.status in (
+                RunStatus.CREATED,
+                RunStatus.PLANNING,
+            ):
+                # D7: a cancel registered before the plan exists is finished by the release,
+                # without asking a model for a plan nobody will run (a maintenance-only process
+                # has no planner at all).
                 return run
-            if run.profile == "undo" and run.plan is not None:
-                # Trusted undo plans exist before their first advance; cancellation still needs
-                # step records to terminate. Materialization is idempotent and performs no IO.
-                self._materialize(run)
-            plan_steps = run.plan.steps if run.plan else ()
-            current = [self._steps.get(run_id, s.id) for s in plan_steps]
-            if any(s.status in _IN_FLIGHT for s in current):
-                raise RunBusyError("a step is executing; try again when it has finished")
-            for step in current:
-                self._fail_step(run_id, step.step_id, "cancelled")
-            run = self._runs.transition(
-                run_id,
-                expected=run.status,
-                to=RunStatus.CANCELLED,
-                completed_at=self._clock(),
-                document=None,
-            )
-            self._audit.record(run_id, "run.cancelled", by, {})
-            self._approvals.close_for_run(run_id, reason="run_cancelled")
-            self._record_outcome(run)
-            self._notify_finished(run)
+            if run.status in (RunStatus.CREATED, RunStatus.PLANNING):
+                run = self._plan(run)
+            if run.status in (
+                RunStatus.RUNNING,
+                RunStatus.PAUSED_FOR_APPROVAL,
+                RunStatus.WAITING_FOR_PERSON,
+            ):
+                run = self._execute(run)
+            span.set("status", run.status.value)
+            if self._executor.verification:
+                self._executor.verification.acknowledge(run_id)
             return run
+
+    def cancel(self, run_id: str, *, by: str) -> tuple[RunRecord, CancelOutcome]:
+        """Register a cancel, then finish it if no pass holds the run (M39 D7).
+
+        `cancelled` when it finished the cancel (or one already had); `pending` when a pass
+        holds the run lock and will finish it on its way out, or a step is still executing;
+        `already_finished` when the run had ended before the request, which then records
+        nothing."""
+        with self._gate.exclusive(run_id):
+            before = self._runs.get(run_id)
+            run = self.register_cancel(run_id, by=by)
+        if run.cancel_requested_at is None:
+            return run, "already_finished"
+        if before.cancel_requested_at is None:
+            self._audit.record(run_id, "run.cancel_requested", by, {})
+        lock = self._lock_for(run_id)
+        if lock.acquire(blocking=False):
+            run = self._release(run_id, lock)
+        else:
+            run = self._runs.get(run_id)
+        return run, cancel_outcome(run)  # `cancelled` only once the run is finished (D7)
+
+    def register_cancel(self, run_id: str, *, by: str) -> RunRecord:
+        """Record the cancel request; called holding the gate exclusively. A run that has
+        ended, or already has a request, is returned unchanged."""
+        run = self._runs.get(run_id)
+        if run.status in _RUN_TERMINAL or run.cancel_requested_at is not None:
+            return run
+        return self._runs.update(run_id, cancel_requested_at=self._clock(), cancel_requested_by=by)
+
+    def _refused(self, run_id: str) -> str | None:
+        """Why new work is refused: a registered cancel, or a run-ending failure (D5, D7)."""
+        resolver = self._executor.verification
+        jobs = resolver.jobs if resolver is not None else None
+        return refusal(self._runs, self._steps, jobs)(run_id)
+
+    def _release(self, run_id: str, lock: threading.Lock) -> RunRecord:
+        """Every return of an `advance` that took the run lock, and a `cancel` that took it:
+        with the gate shared, finish a registered cancel, then release the run lock, then the
+        gate. A registration either commits before this takes the gate, and is finished here,
+        or waits for it and finds the run lock free."""
+        released = False
+        try:
+            current = self._runs.get(run_id)
+            if current.cancel_requested_at is not None and current.status not in _RUN_TERMINAL:
+                # Outside the gate: taking a step over may refuse an attempt, an admission.
+                try:
+                    if current.plan is not None:
+                        # A plan persisted before a crash, with some of its steps never created:
+                        # create them (idempotent, no IO) so the cancel can fail each one.
+                        self._materialize(current)
+                    self._take_over_abandoned(current)
+                except Exception:  # the sweep tries again; the run lock is released below
+                    log.exception("could not take over the steps of run %s", run_id)
+            with self._gate.shared(run_id):
+                try:
+                    run = self._runs.get(run_id)
+                    if run.cancel_requested_at is not None and run.status not in _RUN_TERMINAL:
+                        self._finish_cancel(run)
+                except (StaleRunError, StaleStateError):
+                    pass  # another driver moved the run; its own release finishes the cancel
+                finally:
+                    lock.release()
+                    released = True
+        finally:
+            if not released:  # the gate itself failed: the run lock is still ours to release
+                lock.release()
+        return self._runs.get(run_id)
+
+    def _finish_cancel(self, run: RunRecord) -> RunRecord:
+        """End a run with a registered cancel; called holding the run lock and the gate shared.
+        Every step not yet admitted fails `cancelled`. A step still executing leaves the cancel
+        pending; steps awaiting read-back go on being read after the run is cancelled."""
+        if run.plan is not None:
+            # Trusted undo plans exist before their first advance, and a crash while planning
+            # can persist a plan before all its steps; cancellation needs every step record to
+            # terminate. Materialization is idempotent and performs no IO.
+            self._materialize(run)
+        current = [self._steps.get(run.run_id, s.id) for s in (run.plan.steps if run.plan else ())]
+        if any(s.status in _IN_FLIGHT for s in current):
+            return run  # live: the worker's own pass, or the next advance, finishes it
+        for step in current:
+            self._fail_step(run.run_id, step.step_id, CANCELLED)
+        self._approvals.close_for_run(run.run_id, reason="run_cancelled")  # before terminal
+        run = self._runs.transition(
+            run.run_id,
+            expected=run.status,
+            to=RunStatus.CANCELLED,
+            completed_at=self._clock(),
+            document=None,
+        )
+        self._audit.record(run.run_id, "run.cancelled", run.cancel_requested_by or ACTOR, {})
+        self._record_outcome(run)
+        return self._finalize(run, closed=True)
+
+    def _take_over_abandoned(self, run: RunRecord) -> None:
+        """A cancel finds a step executing with nobody holding the run lock (D7). The lease rule
+        decides: within it the worker may be alive and the executor backs off; past it the step
+        is taken over as recovery does. A write with an intent is reconciled under the intent's
+        own lease; anything else has its open attempt closed `lease_expired`, and the attempt
+        the takeover would start is refused by the cancel, failing the step `cancelled`."""
+        for planned in run.plan.steps if run.plan else ():
+            step = self._steps.get(run.run_id, planned.id)
+            if step.status not in _IN_FLIGHT:
+                continue
+            with contextlib.suppress(StaleStateError, StaleRunError):
+                self._run_tool(run, step)
 
     def _reconcile_pending(self, run: RunRecord) -> bool:
         resolver = self._executor.verification
         if resolver is None:
             return False
         reconciled = False
-        for job in resolver.jobs.for_run(run.tenant_id, run.run_id):
+        # A run-ending refusal already on an intent is applied first (D5): its step fails and
+        # ends the run before any sibling's intent is looked at; `refusal` refuses them anyway.
+        jobs = sorted(
+            resolver.jobs.for_run(run.tenant_id, run.run_id),
+            key=lambda j: (j.result or {}).get("code") not in RUN_ENDING,
+        )
+        for job in jobs:
             if job.kind != READBACK_KIND or job.continued or job.plan_version != run.plan_version:
                 continue
             step = self._steps.get(run.run_id, run_target(job).step_id)
             if step.action_hash != job.action_hash:
                 continue
+            if int(job.payload.get("generation", 0)) != step.authorization_generation:
+                continue  # an earlier generation's intent; acknowledge finishes it
             try:
+                # An intent proven unsent is admitted again; any other is read back (M39 D2).
                 self._executor.reconcile(step)
                 reconciled = True
             except ConcurrentExecutionError:
@@ -560,13 +684,31 @@ class Orchestrator:
     def _start_step(self, run: RunRecord, step: StepRecord) -> bool:
         states = [self._steps.get(run.run_id, dep).status for dep in step.depends_on]
         if any(state in _BAD_UPSTREAM for state in states):
-            self._fail_step(run.run_id, step.step_id, "upstream_failed")
+            # D5: a step behind one that ended the run fails with the run's reason.
+            ended = next(
+                (
+                    s.error
+                    for s in (self._steps.get(run.run_id, d) for d in step.depends_on)
+                    if s.status is StepStatus.FAILED and s.error in RUN_ENDING
+                ),
+                None,
+            )
+            self._fail_step(run.run_id, step.step_id, ended or "upstream_failed")
             return True
         if not all(state in _DONE for state in states):
             return False
-        self._steps.transition(
-            run.run_id, step.step_id, expected=StepStatus.PENDING, to=StepStatus.READY
+        refused, _ = admit(
+            self._gate,
+            self._refused,
+            run.run_id,
+            "step",
+            lambda: self._steps.transition(
+                run.run_id, step.step_id, expected=StepStatus.PENDING, to=StepStatus.READY
+            ),
+            step=step.step_id,
         )
+        if refused is not None:
+            return False  # cancelled (the release finishes it) or ended (settle ends the run)
         self._evaluate_policy(run, self._steps.get(run.run_id, step.step_id))
         return True
 
@@ -594,6 +736,8 @@ class Orchestrator:
             return
         manifest = self._registry.get(step.tool, step.tool_version)
         metadata = dict(step.preparation)
+        # M39 D4: asked again after an approver's loss; kept through preparation for the floor.
+        floor = metadata.get("authority_reapproval")
         if manifest.preparation_required:
             if any(
                 Draft202012Validator(manifest.proposal_schema or manifest.input_schema).iter_errors(
@@ -611,6 +755,8 @@ class Orchestrator:
                 return
             resolved = dict(prepared.args)
             metadata = dict(prepared.metadata)
+            if floor is not None:
+                metadata["authority_reapproval"] = floor
         subject = self._history.subject(step.tool, resolved) if self._history else None
         hold = (
             self._history.hold(run.tenant_id, step.tool, subject)
@@ -640,6 +786,7 @@ class Orchestrator:
                 acting_user_id=run.acting_user_id,
                 user_roles=frozenset(run.roles),
                 variables=variables,
+                reapproval_role=floor if isinstance(floor, str) and floor else None,
             )
             with self._telemetry.span("gawe.policy.evaluate", step_id=step.step_id, tool=step.tool):
                 decision = self._policy.evaluate(ctx)
@@ -708,17 +855,15 @@ class Orchestrator:
             return self._hand_off(run, step, decision, role)
         if decision.outcome == "needs_approval":
             assert step.action_hash is not None
-            if self._approval_state(step) == "none":
+            # A voided approval (M39 D3, D4) is asked again, like none at all.
+            if self._approval_state(step) in {"none", "voided"}:
                 if step.preparation.get("reapproval_required"):
                     self._approvals.close_stale_for_step(run.run_id, step.step_id, step.action_hash)
-                with contextlib.suppress(ApprovalAlreadyOpenError):  # asked just before a restart
-                    self._approvals.request(
-                        run_id=run.run_id,
-                        decision=decision,
-                        requested_by=run.acting_user_id,
-                        preparation=step.preparation,
-                        resolved_args=step.resolved_args,
-                    )
+                try:
+                    if not self._request_approval(run, step, decision):
+                        return False  # a cancel is registered; the pass's release finishes it
+                except ApprovalAlreadyOpenError:  # asked just before a restart
+                    pass
             self._steps.transition(
                 run.run_id,
                 step.step_id,
@@ -807,6 +952,25 @@ class Orchestrator:
             )
         return marked
 
+    def _request_approval(self, run: RunRecord, step: StepRecord, decision: PolicyDecision) -> bool:
+        """Request an approval as an admission (D7). False when a cancel or the run's end (D5)
+        refused it."""
+        refused, _ = admit(
+            self._gate,
+            self._refused,
+            run.run_id,
+            "approval",
+            lambda: self._approvals.request(
+                run_id=run.run_id,
+                decision=decision,
+                requested_by=run.acting_user_id,
+                preparation=step.preparation,
+                resolved_args=step.resolved_args,
+            ),
+            step=step.step_id,
+        )
+        return refused is None
+
     def _check_approval(self, run: RunRecord, step: StepRecord) -> bool:
         assert step.action_hash is not None
         status = self._approvals.state_for(
@@ -814,22 +978,24 @@ class Orchestrator:
         )
         if status.state == "pending":
             return False
+        if status.state == "voided":
+            # M39 D3, D4: a voided approval (an approver's loss, an ambiguous order) never
+            # authorizes; the same decision is asked again, never sent under it.
+            decision = step.policy_decision
+            if decision is not None and decision.outcome == "needs_approval":
+                try:
+                    return self._request_approval(run, step, decision)
+                except ApprovalAlreadyOpenError:
+                    return False
         if status.state == "none" and step.preparation.get("reapproval_required"):
             # A delayed worker may have inserted an obsolete pending request between stores.
             decision = step.policy_decision
             if decision is not None and decision.outcome == "needs_approval":
                 self._approvals.close_stale_for_step(run.run_id, step.step_id, step.action_hash)
                 try:
-                    self._approvals.request(
-                        run_id=run.run_id,
-                        decision=decision,
-                        requested_by=run.acting_user_id,
-                        preparation=step.preparation,
-                        resolved_args=step.resolved_args,
-                    )
+                    return self._request_approval(run, step, decision)
                 except ApprovalAlreadyOpenError:
                     return False
-                return True
         if status.record is not None and status.record.decided_at is not None:
             latency = (status.record.decided_at - status.record.requested_at).total_seconds()
             self._telemetry.observe("gawe.approval.latency_seconds", latency, decision=status.state)
@@ -907,7 +1073,6 @@ class Orchestrator:
         if statuses & _IN_FLIGHT:
             return run  # another worker is mid-execution; check back later
         if statuses & {StepStatus.DENIED, StepStatus.REJECTED, StepStatus.NOT_DONE_BY_PERSON}:
-            self._terminate_remaining(run, steps)
             if StepStatus.DENIED in statuses:
                 code = "policy_denied"
             elif StepStatus.REJECTED in statuses:
@@ -915,11 +1080,18 @@ class Orchestrator:
             else:
                 code = "handoff_not_done"  # a person chose not to do it, like a rejection
             return self._finish(run, RunStatus.DENIED, code)
+        ending = next(
+            (s.error for s in steps if s.status is StepStatus.FAILED and s.error in RUN_ENDING),
+            None,
+        )
+        if ending is not None:
+            # M39 D5: a requester's loss, or not knowing, ends the run. Its open approvals are
+            # closed first (D7's order), then the rest of its steps fail with the same code;
+            # steps already sent keep reconciling.
+            return self._finish(run, RunStatus.FAILED, ending, remaining=ending, close=ending)
         if StepStatus.VERIFICATION_UNKNOWN in statuses:
-            self._terminate_remaining(run, steps)
             return self._finish(run, RunStatus.UNKNOWN, "verification_unknown")
         if statuses & {StepStatus.FAILED, StepStatus.VERIFICATION_BLOCKED}:
-            self._terminate_remaining(run, steps)
             return self._finish(run, RunStatus.FAILED, "step_failed")
         if statuses <= _DONE:
             return self._finish(run, RunStatus.COMPLETED, None)
@@ -947,15 +1119,36 @@ class Orchestrator:
             self._audit.record(run.run_id, "run.waiting_for_person", ACTOR, {"prepared": prepared})
         return run
 
-    def _terminate_remaining(self, run: RunRecord, steps: list[StepRecord]) -> None:
-        for step in steps:
-            if step.status not in STEP_TERMINAL:
-                self._fail_step(run.run_id, step.step_id, "run_terminated")
+    def _finish(
+        self,
+        run: RunRecord,
+        to: RunStatus,
+        error: str | None,
+        *,
+        remaining: str = "run_terminated",
+        close: str | None = None,
+    ) -> RunRecord:
+        """Every transition into a terminal status (M39 D7), under the gate shared: a
+        registered cancel ends the run `cancelled` instead, each step reported by its own
+        state; otherwise the steps left fail with `remaining`, then the run ends. `close`
+        closes the run's open approvals first, with that reason."""
+        with self._gate.shared(run.run_id):
+            current = self._runs.get(run.run_id)
+            if current.status in _RUN_TERMINAL:
+                return current
+            if current.cancel_requested_at is not None:
+                return self._finish_cancel(current)
+            if close is not None:
+                self._approvals.close_for_run(run.run_id, reason=close)
+            for planned in current.plan.steps if current.plan else ():
+                if self._steps.get(run.run_id, planned.id).status not in STEP_TERMINAL:
+                    self._fail_step(run.run_id, planned.id, remaining)
+            return self._terminal(current, to, error)
 
-    def _finish(self, run: RunRecord, to: RunStatus, error: str | None) -> RunRecord:
-        current = self._runs.get(run.run_id)
-        if current.status in _RUN_TERMINAL:
-            return current
+    def _terminal(self, current: RunRecord, to: RunStatus, error: str | None) -> RunRecord:
+        run = current
+        # D7's order: no crash can leave a terminal run with an approval still open.
+        self._approvals.close_for_run(run.run_id, reason=f"run_{to.value}")
         finished = self._runs.transition(
             run.run_id,
             expected=current.status,
@@ -965,10 +1158,31 @@ class Orchestrator:
             document=None,  # a finished run keeps no raw document
         )
         self._audit.record(run.run_id, f"run.{to.value}", ACTOR, {"error": error})
-        self._approvals.close_for_run(run.run_id, reason=f"run_{to.value}")
         self._record_outcome(finished)
-        self._notify_finished(finished)
-        return finished
+        return self._finalize(finished, closed=True)
+
+    def _finalize(self, run: RunRecord, *, closed: bool = False) -> RunRecord:
+        """Finish a terminal run (D7, requirement 2): close any approval still open and record
+        any closure's lost audit event, run the required bookkeeping, then set `finalized_at`
+        last. A failing or deferring hook leaves the mark unset for the sweep to retry. Every
+        part is idempotent. Anchoring follows the mark, best-effort, so a run is anchored once."""
+        assert run.status in _RUN_TERMINAL
+        if run.finalized_at is not None:
+            return run
+        if not closed:
+            self._approvals.close_for_run(run.run_id, reason=f"run_{run.status.value}")
+        settled = True
+        if self._settle_finished is not None:
+            try:
+                settled = self._settle_finished(run)
+            except Exception:  # required: the run stays unfinished and the sweep tries again
+                log.exception("completion bookkeeping failed for run %s", run.run_id)
+                return run
+        if not settled:
+            return run  # deferred: whatever settles it finishes the run, anchoring then
+        run = self._runs.update(run.run_id, finalized_at=self._clock())
+        self._notify_finished(run)
+        return run
 
     def _notify_finished(self, run: RunRecord) -> None:
         if self._on_finished is None:
@@ -986,4 +1200,4 @@ class Orchestrator:
 
     def _lock_for(self, run_id: str) -> threading.Lock:
         with self._locks_guard:
-            return self._locks.setdefault(run_id, threading.Lock())
+            return self._locks.setdefault(run_key(run_id), threading.Lock())

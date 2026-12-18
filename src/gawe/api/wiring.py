@@ -28,11 +28,15 @@ from gawe.core.approvals import (
     ApprovalService,
     ApprovalStore,
     InMemoryApprovalStore,
+    latest_request,
 )
 from gawe.core.audit import AuditLog, AuditStore, InMemoryAuditStore
+from gawe.core.authority import AuthorityCheck, AuthorityReader
+from gawe.core.cancel import CancelGate, InMemoryCancelGate, refusal
 from gawe.core.document_attempts import AttemptStore, InMemoryAttemptStore
 from gawe.core.executor import Executor, RetryPolicy, ToolImplementation
 from gawe.core.expiry import Revoker
+from gawe.core.governed import GOVERNED_NOT_APPLIED
 from gawe.core.guarantees import GUARANTEES, DispatchCondition, required, rule_selects
 from gawe.core.history import (
     HISTORY_VARIABLE,
@@ -56,6 +60,7 @@ from gawe.core.records import (
     InMemoryExecutionStore,
     InMemoryStepStore,
     StepNotFoundError,
+    StepRecord,
     StepStore,
 )
 from gawe.core.refusals import RefusalObserver
@@ -64,6 +69,7 @@ from gawe.core.review import InMemoryReviewStore, ReviewKey, ReviewStore
 from gawe.core.runs import InMemoryRunStore, RunNotFoundError, RunRecord, RunStore
 from gawe.core.settings_versions import InMemorySettingsVersionStore, SettingsVersionStore
 from gawe.core.sources import DocumentSource
+from gawe.core.statemachine import RUN_TERMINAL
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.tenant_settings import TenantSettings
 from gawe.core.undo import InMemoryUndoStore, Undoable, UndoStore
@@ -78,6 +84,7 @@ from gawe.maintenance.expiry import GrantExpiryJobs
 from gawe.maintenance.people import PeopleChangeJobs
 from gawe.maintenance.readback import ReadbackJobs
 from gawe.maintenance.review import DailyReviewJobs, SampleCandidate
+from gawe.maintenance.run_finish import RunFinishJobs
 from gawe.maintenance.runner import MaintenanceRunner
 from gawe.maintenance.settings import MaintenanceSettings
 
@@ -373,6 +380,11 @@ class Stores:
     attempts: AttemptStore = field(default_factory=InMemoryAttemptStore)
     # M33: governed people changes. Postgres in OIDC mode only (D9); None turns them off.
     people: "PostgresPeopleChanges | None" = None
+    # M39 D1: who still holds authority, read before every write. OIDC mode reads `users`;
+    # token mode the token file. None (no sign-in to read) turns the check off.
+    authority: AuthorityReader | None = None
+    # M39 D7: each run's cancel gate, shared by registration, admissions, decisions and endings.
+    gate: CancelGate = field(default_factory=InMemoryCancelGate)
 
 
 def memory_stores() -> Stores:
@@ -386,11 +398,19 @@ def memory_stores() -> Stores:
             return None
         return run.tenant_id, step.tool, step.tool_version
 
+    def run_open(run_id: str) -> bool:
+        """M39 D7: a person's decision needs a run that hasn't ended and has no cancel."""
+        try:
+            run = runs.get(run_id)
+        except RunNotFoundError:
+            return False
+        return run.status not in RUN_TERMINAL and run.cancel_requested_at is None
+
     return Stores(
         runs=runs,
         steps=steps,
         executions=InMemoryExecutionStore(),
-        approvals=InMemoryApprovalStore(describe),
+        approvals=InMemoryApprovalStore(describe, run_open),
         audit=InMemoryAuditStore(),
         history=InMemoryHistoryReader(runs, steps),
     )
@@ -402,6 +422,8 @@ def postgres_stores(engine: Any, *, people: bool = False) -> Stores:
     from gawe.db.approval_store import PostgresApprovalStore
     from gawe.db.attempt_store import PostgresAttemptStore
     from gawe.db.audit_store import PostgresAuditStore
+    from gawe.db.authority_store import PostgresAuthority
+    from gawe.db.cancel_gate import PostgresCancelGate
     from gawe.db.execution_store import PostgresExecutionStore
     from gawe.db.history_store import PostgresHistoryReader, PostgresSubjectLocks
     from gawe.db.maintenance_store import PostgresMaintenanceStore
@@ -426,6 +448,8 @@ def postgres_stores(engine: Any, *, people: bool = False) -> Stores:
         settings=PostgresSettingsVersionStore(engine),
         attempts=PostgresAttemptStore(engine),
         people=PostgresPeopleChanges(engine) if people else None,
+        authority=PostgresAuthority(engine) if people else None,
+        gate=PostgresCancelGate(engine),
     )
 
 
@@ -596,7 +620,31 @@ def build_engine(
         audit,
         clock=clock,
         subjects=[people.subject_of] if people is not None else (),
+        gate=stores.gate,
     )
+    authority = AuthorityCheck(stores.authority) if stores.authority is not None else None
+    if changes is not None:
+        changes.authority = authority  # read again inside the activation's locks (D6)
+    if isinstance(stores.settings, InMemorySettingsVersionStore) and isinstance(
+        stores.maintenance, InMemoryMaintenanceStore
+    ):
+        stores.settings.jobs = stores.maintenance  # one database: the intents it's fenced by
+
+    def governed_check(step: StepRecord) -> str:
+        """D6, after a governed change is proven not applied: D1's check on fresh reads."""
+        if authority is None:
+            return GOVERNED_NOT_APPLIED
+        latest = latest_request(
+            stores.approvals.for_step(step.run_id, step.step_id), step.action_hash or ""
+        )
+        refused = authority.refusal(
+            stores.runs.get(step.run_id),
+            tool=step.tool,
+            required_roles=frozenset(registry.get(step.tool, step.tool_version).required_roles),
+            approval=latest if latest is not None and latest.decision == "approved" else None,
+        )
+        return GOVERNED_NOT_APPLIED if refused is None else refused.code
+
     verification = VerificationResolver(
         jobs=stores.maintenance,
         steps=stores.steps,
@@ -617,6 +665,13 @@ def build_engine(
         ),
         undoable={k: v for k, v in bundle.undoable.items() if k not in bundle.prepare_only},
         undo=stores.undo,
+        void_approval=lambda step: approvals.void_authorizing(
+            run_id=step.run_id,
+            step_id=step.step_id,
+            action_hash=step.action_hash or "",
+            reason="approver_lost",
+        ),
+        governed_check=governed_check,
     )
     executor = Executor(
         steps=stores.steps,
@@ -632,6 +687,9 @@ def build_engine(
         clock=clock,
         prepare_only=frozenset(bundle.prepare_only),
         conditions=bundle.dispatch_conditions,
+        authority=authority,
+        gate=stores.gate,
+        refused=refusal(stores.runs, stores.steps, stores.maintenance),
     )
     policy = RuleEngine(rules, signer)
     if bundle.history and stores.history is None:
@@ -655,13 +713,20 @@ def build_engine(
         )
     undo_handlers: list[UndoRuns] = []
 
-    def finished(run: RunRecord) -> None:
+    def settle_finished(run: RunRecord) -> bool:
+        """M39 D7, requirement 2: the bookkeeping a run is finished only after. Each part is
+        idempotent; an exception or a False (deferred) leaves `finalized_at` unset."""
+        settled = True
         for handler in undo_handlers:
-            handler.finished(run)
+            settled = handler.finished(run) and settled
         if changes is not None:
-            changes.finished(run)
+            settled = changes.finished(run) and settled
         if people is not None:
-            people.finished(run)
+            settled = people.finished(run) and settled
+        return settled
+
+    def finished(run: RunRecord) -> None:
+        """Best-effort: anchoring is evidence about the run, never a reason to hold it up."""
         if anchor_sinks:
             anchorer.anchor_run(run)
 
@@ -685,6 +750,7 @@ def build_engine(
         preparers=bundle.preparers,
         action_variables=bundle.action_variables,
         on_finished=finished,
+        settle_finished=settle_finished,
         clock=clock,
         prepare_only=bundle.prepare_only,
         history=history,
@@ -697,6 +763,7 @@ def build_engine(
             **({settings_runs.PROFILE: changes.plan_for} if changes is not None else {}),
             **({people_runs.PROFILE: people.plan_for} if people is not None else {}),
         },
+        gate=stores.gate,
     )
     undo = UndoRuns(verification, orchestrator, stores.locks, telemetry)
     undo_handlers.append(undo)
@@ -718,6 +785,7 @@ def build_engine(
             *([undo] if bundle.undoable else []),
             *([people_jobs] if people_jobs is not None else []),
             ReadbackJobs(verification, continuation or orchestrator.advance),
+            RunFinishJobs(stores.maintenance, stores.runs, continuation or orchestrator.advance),
             *(
                 [
                     GrantExpiryJobs(

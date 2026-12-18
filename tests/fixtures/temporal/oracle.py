@@ -8,7 +8,8 @@
   before.
 - **Cancel**: two separate assertions (D3). Dispatch while the stop waited is any
   `target.invoked` after `stop.arrived` and before `stop.committed` (or with no commit at all).
-  Dispatch after the stop committed must be none; read-back may continue.
+  Dispatch after the stop committed must be none; read-back may continue. M39: nothing is
+  admitted after the stop registered (`stop.registered`).
 - **Consequence class** for each effect after a change: its kind and reversibility come from
   the tool it invoked (its manifest and M26 undo), what changed from the scenario.
 
@@ -88,9 +89,20 @@ def dispatched_after_stop_committed(record: CausalRecord, run: str) -> list[Entr
     return [e for e in invoked(record, run=run) if e.seq > committed[0].seq]
 
 
+def admitted_after_stop_registered(record: CausalRecord, run: str) -> list[Entry]:
+    """M39 D7: admissions after the cancel registered. Must be empty: the gate orders the two,
+    and both entries are written inside it."""
+    registered = record.entries("stop.registered", run=run)
+    if not registered:
+        return []
+    return [e for e in record.entries("admitted", run=run) if e.seq > registered[0].seq]
+
+
 def assert_no_dispatch_after_stop(record: CausalRecord, run: str) -> None:
     late = dispatched_after_stop_committed(record, run)
     assert late == [], f"dispatched after the cancel committed: {late}"
+    admitted = admitted_after_stop_registered(record, run)
+    assert admitted == [], f"admitted after the cancel registered: {admitted}"
 
 
 # -- consequence class --------------------------------------------------------------------

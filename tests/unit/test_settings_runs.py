@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.fixtures.fenced import fenced_intent
 from tests.flow import T0
 from tests.helpers import signer
 from tests.unit.test_daily_review import Desk
@@ -20,6 +21,7 @@ from gawe.api.auth import Identity
 from gawe.api.background import InlineBackground
 from gawe.api.wiring import assemble, memory_stores
 from gawe.apps import contract_review as cr
+from gawe.core.maintenance import InMemoryMaintenanceStore
 from gawe.core.settings_versions import InMemorySettingsVersionStore
 from gawe.core.tenant_settings import SETTINGS_ENV, TenantSettings, TenantSettingsError
 from gawe.demo.model import DemoModel
@@ -47,7 +49,14 @@ def change(store: Any, tenant: str, **values: Any) -> int:
         dry_run=None,
         now=T0,
     )
-    store.activate(tenant, APP, new.version, decided_by="sam", now=T0)
+    if store.jobs is None:  # a store on its own, not the engine's
+        store.jobs = InMemoryMaintenanceStore()
+    fence = fenced_intent(
+        store.jobs, tenant_id=tenant, run_id=f"change-{new.version}", now=T0
+    )  # its run's write intent (M39 D6)
+    store.activate(
+        tenant, APP, new.version, fence=fence, clock=lambda: T0, authorize=lambda: (None, "sam")
+    )
     return int(new.version)
 
 

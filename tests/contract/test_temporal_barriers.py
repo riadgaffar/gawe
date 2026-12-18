@@ -10,7 +10,6 @@ These check the harness, not GAWE's authority behaviour: S3 to S5 pin that.
 Skipped unless GAWE_TEST_DATABASE_URL is set (`make test-integration`).
 """
 
-import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -105,13 +104,22 @@ def test_an_approved_email_writes_the_whole_sequence_in_order(app: TemporalApp, 
     assert app.decide("lee", item).status_code == 200
     app.settle()
     assert app.run("rita", run_id)["status"] == "completed"
+    # M39 S6: each admission (the step, its approval request, its attempt) is recorded too.
     assert kinds(app, run_id) == [
         ("decision.started", "mail"),
+        ("admitted", "mail"),
         ("decision.made", "mail"),
+        ("admitted", "mail"),
         ("step.claimed", "mail"),
+        ("admitted", "mail"),
         ("target.invoked", "mail"),
         ("target.accepted", "mail"),
         ("readback.observed", "mail"),
+    ]
+    assert [e.data["admitted"] for e in app.scenario.record.entries("admitted", run=run_id)] == [
+        "step",
+        "approval",
+        "attempt",
     ]
     (accepted,) = oracle.accepted(app.scenario.record, run=run_id)
     assert accepted.data["source"] == "mail_server"
@@ -315,26 +323,28 @@ def test_before_readback_holds_with_the_send_finished_and_unconfirmed(
 # -- the cancel handshake ------------------------------------------------------------------
 
 
-def test_stop_arrives_before_the_run_lock_while_a_pass_holds_it(
+def test_stop_registers_and_returns_while_a_pass_holds_the_run_lock(
     app: TemporalApp, points: Points
 ) -> None:
+    # M39 D7: the cancel no longer waits for the run lock. It registers under the cancel gate
+    # and returns `pending` while the pass holds the lock; the pass's release commits it.
     barrier = points.before_invoke("get")
     run_id = start(app, plans.READ_THEN_APPROVED)
     barrier.wait_reached()  # the advance pass holds the run lock here
     cancel = send_cancel(app, "rita", run_id)
     record = app.scenario.record
     arrived = barrier_entry(app, run_id, "stop.arrived")
-    time.sleep(0.2)
-    assert not cancel.returned  # still waiting for the lock
-    assert not record.entries("stop.committed", run=run_id)
-    assert app.run("rita", run_id)["status"] == "running"
-    barrier.release()
     reply = cancel.wait()
+    assert reply == {"http": 200, "status": "running"}
+    assert cancel.cancel is not None and cancel.cancel["outcome"] == "pending"
+    assert not record.entries("stop.committed", run=run_id)
+    barrier.release()
     app.settle()
+    registered = barrier_entry(app, run_id, "stop.registered")
     committed = barrier_entry(app, run_id, "stop.committed")
     returned = barrier_entry(app, run_id, "stop.returned")
     sent = barrier_entry(app, run_id, "stop.sent")
-    assert sent.seq < arrived.seq < committed.seq < returned.seq
-    assert reply == {"http": 200, "status": "cancelled"}
+    assert sent.seq < arrived.seq < registered.seq < returned.seq < committed.seq
+    assert app.run("rita", run_id)["status"] == "cancelled"
     assert [e.data["step"] for e in oracle.dispatched_while_stop_waited(record, run_id)] == ["get"]
     oracle.assert_no_dispatch_after_stop(record, run_id)

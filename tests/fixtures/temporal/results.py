@@ -1,11 +1,8 @@
-"""The M38 section of `docs/results.md`, generated from the catalogue and the pins (plan S6).
+"""The M38 section of `docs/results.md`, as M38 generated it from the catalogue and the pins
+(plan S6). Frozen since M39 (`m38_frozen.py`): kept for reference, never written again.
 
-The section between the markers is never written by hand:
-
-    python -m tests.fixtures.temporal.results          # print it
-    python -m tests.fixtures.temporal.results --write  # replace it in docs/results.md
-
-`tests/unit/test_temporal_results.py` fails if the file and this output differ.
+`python -m tests.fixtures.temporal.results` still prints the section from the current pins;
+`--write` is refused. `tests/unit/test_temporal_results.py` checks the frozen block's sha256.
 """
 
 import re
@@ -119,9 +116,8 @@ def current(text: str) -> str:
 
 
 def write() -> None:
-    text = RESULTS.read_text()
-    start, end = text.index(BEGIN), text.index(END) + len(END) + 1
-    RESULTS.write_text(text[:start] + render() + text[end:])
+    """Refused: the M38 section is frozen as measured (M39 plan S1)."""
+    raise RuntimeError("the M38 section is frozen as measured (M39 plan S1); see m38_frozen.py")
 
 
 if __name__ == "__main__":

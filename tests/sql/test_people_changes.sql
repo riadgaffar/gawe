@@ -101,13 +101,48 @@ BEGIN
     WHERE id = appr;
     RESET ROLE;
 END $$;
--- Calls apply_people_change as gawe_app: 'ok' or the refusal code expected.
+-- M39 (0020): the run's write intent for step `apply`, its lease held by `owner`, created once.
+-- Returns its job id. A run-backed change applies only under this fence.
+CREATE FUNCTION pg_temp.pc_intent(cid uuid) RETURNS text
+LANGUAGE plpgsql AS $$
+DECLARE
+    c people_changes%ROWTYPE;
+    jid text;
+BEGIN
+    SELECT * INTO c FROM people_changes WHERE id = cid;
+    jid := encode(sha256(convert_to('intent:' || c.run_id::text, 'UTF8')), 'hex');
+    IF NOT EXISTS (SELECT 1 FROM runs WHERE id = c.run_id) THEN
+        RETURN jid;  -- no run, so no step and no intent: the function says which is missing
+    END IF;
+    INSERT INTO maintenance_jobs (job_id, tenant_id, run_id, revision, due_at, lease_until,
+                                  record)
+    VALUES (jid, c.tenant_id, c.run_id, 1, now(), now() + interval '30 seconds',
+            jsonb_build_object('job_id', jid, 'kind', 'write_readback',
+                'tenant_id', c.tenant_id, 'run_id', c.run_id, 'plan_version', 1,
+                'step_id', 'apply', 'action_hash', repeat('c', 64), 'operation_key', 'k',
+                'created_at', now(), 'deadline', now() + interval '1 hour', 'due_at', now(),
+                'payload', '{}'::jsonb, 'revision', 1, 'continued', false,
+                'lease_owner', 'owner', 'lease_until', now() + interval '30 seconds'))
+    ON CONFLICT (job_id) DO NOTHING;
+    RETURN jid;
+END $$;
+-- Calls apply_people_change as gawe_app: 'ok' or the refusal code expected. A run-backed change
+-- is called under its intent's fence (0020); an immediate one with the change id alone.
 CREATE FUNCTION pg_temp.pc_apply(cid uuid, expected text, label text) RETURNS void
 LANGUAGE plpgsql AS $$
+DECLARE
+    jid text;
 BEGIN
+    IF (SELECT run_id FROM people_changes WHERE id = cid) IS NOT NULL THEN
+        jid := pg_temp.pc_intent(cid);
+    END IF;
     SET LOCAL ROLE gawe_app;
     BEGIN
-        PERFORM apply_people_change(cid);
+        IF jid IS NULL THEN
+            PERFORM apply_people_change(cid);
+        ELSE
+            PERFORM apply_people_change(cid, jid, 'owner', 0, now());
+        END IF;
     EXCEPTION WHEN OTHERS THEN
         RESET ROLE;
         IF expected <> 'ok' AND SQLSTATE = 'GP001' AND SQLERRM = expected THEN
@@ -165,11 +200,13 @@ SELECT pg_temp.pc_check(
     AND NOT has_table_privilege('gawe_app', 'grantable_roles', 'INSERT'),
     'gawe_app has no write on user_roles, roles, the revision, a change''s values or the role list');
 SELECT pg_temp.pc_check(
-    has_function_privilege('gawe_app', 'apply_people_change(uuid)', 'EXECUTE')
+    has_function_privilege('gawe_app',
+        'apply_people_change(uuid, text, text, integer, timestamptz)', 'EXECUTE')
     AND has_function_privilege('gawe_app', 'people_lock_tenant(uuid)', 'EXECUTE')
     AND has_function_privilege('gawe_app', 'people_set_grantable_roles(uuid, text[])', 'EXECUTE')
     AND has_column_privilege('gawe_app', 'people_changes', 'state', 'UPDATE')
-    AND NOT has_function_privilege('public', 'apply_people_change(uuid)', 'EXECUTE')
+    AND NOT has_function_privilege('public',
+        'apply_people_change(uuid, text, text, integer, timestamptz)', 'EXECUTE')
     AND NOT has_function_privilege('public', 'people_refuse(text)', 'EXECUTE'),
     'gawe_app may call the functions and settle a change; PUBLIC may not');
 
@@ -577,11 +614,11 @@ SELECT pg_temp.pc_decide(pg_temp.pc_bind('00000000-0000-0000-0000-000000003407')
     '00000000-0000-0000-0000-0000000033b3');
 SELECT pg_temp.pc_apply('00000000-0000-0000-0000-000000003407', 'self_approval',
     'an approval decided by the subject refused self_approval');
+-- (M39, 0020: the proposer must still be an admin, so the admin proposes and decides.)
 SELECT pg_temp.pc_change('00000000-0000-0000-0000-000000003408', 'roles',
-    '00000000-0000-0000-0000-0000000033b4', NULL, ARRAY['legal_reviewer', 'security_admin'], '{}',
-    '00000000-0000-0000-0000-0000000033b3');
+    '00000000-0000-0000-0000-0000000033b4', NULL, ARRAY['legal_reviewer', 'security_admin'], '{}');
 SELECT pg_temp.pc_decide(pg_temp.pc_bind('00000000-0000-0000-0000-000000003408',
-    '00000000-0000-0000-0000-0000000033b1'), '00000000-0000-0000-0000-0000000033b3');
+    '00000000-0000-0000-0000-0000000033b2'), '00000000-0000-0000-0000-0000000033b1');
 SELECT pg_temp.pc_apply('00000000-0000-0000-0000-000000003408', 'self_approval',
     'an approval decided by the proposer refused self_approval');
 
@@ -762,6 +799,120 @@ SELECT pg_temp.pc_change('00000000-0000-0000-0000-00000000341a', 'disable',
     '00000000-0000-0000-0000-0000000033c1', '00000000-0000-0000-0000-0000000033a2');
 SELECT pg_temp.pc_apply('00000000-0000-0000-0000-00000000341a', 'no_governing_pair',
     'one person holding both roles isn''t a pair: no governed change applies');
+
+-- ------------------------------------------------------------ the fence and the proposer (0020)
+
+-- Calls the function with the fence given, as gawe_app: 'ok' or the refusal code expected.
+CREATE FUNCTION pg_temp.pc_fenced(cid uuid, owner text, generation integer, at timestamptz,
+                                  expected text, label text) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    jid text := pg_temp.pc_intent(cid);
+BEGIN
+    SET LOCAL ROLE gawe_app;
+    BEGIN
+        PERFORM apply_people_change(cid, jid, owner, generation, at);
+    EXCEPTION WHEN OTHERS THEN
+        RESET ROLE;
+        IF expected <> 'ok' AND SQLSTATE = 'GP001' AND SQLERRM = expected THEN
+            RAISE NOTICE 'PASS: %', label;
+            RETURN;
+        END IF;
+        RAISE EXCEPTION 'FAIL: % (expected %, got %: %)', label, expected, SQLSTATE, SQLERRM;
+    END;
+    RESET ROLE;
+    IF expected <> 'ok' THEN
+        RAISE EXCEPTION 'FAIL: % (expected %, but it applied)', label, expected;
+    END IF;
+    RAISE NOTICE 'PASS: %', label;
+END $$;
+
+SELECT pg_temp.pc_check(to_regprocedure('apply_people_change(uuid)') IS NULL,
+    'the one-argument function is gone: nothing calls around the fence');
+
+-- An approved change to add a role, proposed by the admin and approved by a security_admin.
+SELECT pg_temp.pc_change('00000000-0000-0000-0000-000000003420', 'roles',
+    '00000000-0000-0000-0000-0000000033b3', NULL, ARRAY['case_manager'], '{}');
+SELECT pg_temp.pc_decide(pg_temp.pc_bind('00000000-0000-0000-0000-000000003420'),
+    '00000000-0000-0000-0000-0000000033b2');
+SELECT pg_temp.pc_intent('00000000-0000-0000-0000-000000003420');
+DO $$
+BEGIN
+    SET LOCAL ROLE gawe_app;
+    PERFORM apply_people_change('00000000-0000-0000-0000-000000003420');
+    RAISE EXCEPTION 'FAIL: a run-backed change applied without its fence';
+EXCEPTION WHEN SQLSTATE 'GP001' THEN
+    RESET ROLE;
+    PERFORM pg_temp.pc_check(SQLERRM = 'fence_required',
+        'a run-backed change called without its fence is refused fence_required');
+END $$;
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'someone else', 0, now(),
+    'dispatch_fenced', 'another lease owner is refused dispatch_fenced');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'owner', 1, now(),
+    'dispatch_fenced', 'another generation is refused dispatch_fenced');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'owner', 0,
+    now() + interval '31 seconds', 'dispatch_fenced',
+    'a time past the lease, read after the locks, is refused dispatch_fenced');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'owner', 0,
+    now() + interval '2 hours', 'dispatch_fenced', 'a time past the deadline is refused');
+UPDATE maintenance_jobs SET record = record || '{"result": {"outcome": "unknown"}}'::jsonb
+ WHERE job_id = pg_temp.pc_intent('00000000-0000-0000-0000-000000003420');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'owner', 0, now(),
+    'dispatch_fenced', 'an intent with a result is refused dispatch_fenced');
+UPDATE maintenance_jobs SET record = record - 'result'
+ WHERE job_id = pg_temp.pc_intent('00000000-0000-0000-0000-000000003420');
+SELECT pg_temp.pc_check(
+    (SELECT state = 'proposed' FROM people_changes
+      WHERE id = '00000000-0000-0000-0000-000000003420'),
+    'a fenced call applies nothing');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003420', 'owner', 0, now(), 'ok',
+    'under a fence that holds, the change applies');
+
+-- The proposer no longer an admin (a security_admin here): refused proposer_lost, before any
+-- check of the approval (D1's precedence; here it would also be a self-approval).
+SELECT pg_temp.pc_change('00000000-0000-0000-0000-000000003421', 'roles',
+    '00000000-0000-0000-0000-0000000033b3', NULL, ARRAY['legal_reviewer'], '{}',
+    '00000000-0000-0000-0000-0000000033b2');
+SELECT pg_temp.pc_decide(pg_temp.pc_bind('00000000-0000-0000-0000-000000003421',
+    '00000000-0000-0000-0000-0000000033b1'), '00000000-0000-0000-0000-0000000033b2');
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003421', 'owner', 0, now(),
+    'proposer_lost', 'a proposer who no longer holds admin is refused proposer_lost');
+
+-- A voided approval never authorizes (0019): approval_void.
+SELECT pg_temp.pc_change('00000000-0000-0000-0000-000000003422', 'roles',
+    '00000000-0000-0000-0000-0000000033b3', NULL, ARRAY['legal_reviewer'], '{}');
+DO $$
+DECLARE
+    a uuid := pg_temp.pc_bind('00000000-0000-0000-0000-000000003422');
+BEGIN
+    PERFORM pg_temp.pc_decide(a, '00000000-0000-0000-0000-0000000033b2');
+    UPDATE approvals SET voided_at = now(), void_reason = 'approver_lost' WHERE id = a;
+END $$;
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003422', 'owner', 0, now(),
+    'approval_void', 'a voided latest approval is refused approval_void');
+
+-- The latest request is the one with the highest request_seq, whatever its time.
+SELECT pg_temp.pc_change('00000000-0000-0000-0000-000000003423', 'roles',
+    '00000000-0000-0000-0000-0000000033b3', NULL, ARRAY['legal_reviewer'], '{}');
+DO $$
+DECLARE
+    a uuid := pg_temp.pc_bind('00000000-0000-0000-0000-000000003423');
+    later uuid := gen_random_uuid();
+BEGIN
+    PERFORM pg_temp.pc_decide(a, '00000000-0000-0000-0000-0000000033b2');
+    INSERT INTO approvals (id, step_id, action_hash, approver_role, requested_by, requested_at,
+                           expires_at)
+    SELECT later, step_id, action_hash, approver_role, requested_by,
+           requested_at - interval '1 minute', expires_at
+      FROM approvals WHERE id = a;
+    PERFORM pg_temp.pc_decide(later, '00000000-0000-0000-0000-0000000033b2', 'rejected');
+    PERFORM pg_temp.pc_check(
+        (SELECT request_seq FROM approvals WHERE id = later)
+        > (SELECT request_seq FROM approvals WHERE id = a),
+        'a request inserted later is numbered later, though timed earlier');
+END $$;
+SELECT pg_temp.pc_fenced('00000000-0000-0000-0000-000000003423', 'owner', 0, now(),
+    'approval_rejected', 'the latest request by request_seq counts: rejected');
 
 -- ------------------------------------------------------------ the sweep's jobs (S3)
 

@@ -78,6 +78,9 @@ class VerificationView(View):
     plan_version: int
     operation_key: str
     action_hash: str
+    # M39 D5: the authorization generation the intent was written under; a step shows only
+    # its current generation's intent, an earlier one's stays in the list.
+    generation: int = 0
     deadline: datetime
     due_at: datetime
     outcome: str | None = None
@@ -116,6 +119,17 @@ class DecisionView(View):
     closed_because: str | None = None
 
 
+class VoidedApprovalView(View):
+    """M39 D3: an approval that no longer authorizes its step, and why. `approver_lost`: the
+    approver lost the authority it relied on before the step was sent; `ambiguous_order`: two
+    requests tied, so neither counts. The step asks again."""
+
+    decided_by: str
+    decided_at: datetime
+    voided_at: datetime
+    reason: Literal["approver_lost", "ambiguous_order"]
+
+
 class StepView(View):
     record_evidence: RecordEvidenceView | None = None
     step_id: str
@@ -135,6 +149,9 @@ class StepView(View):
     checked_not_enforced: tuple[str, ...] = ()
     # M34: the decision that counts now on this step's approval, or None.
     decision: DecisionView | None = None
+    # M39 D3/D4: approvals voided on this step, oldest first, and whether it is asking again.
+    voided_approvals: tuple[VoidedApprovalView, ...] = ()
+    asking_again: bool = False
 
 
 class DocumentRefView(View):
@@ -150,6 +167,30 @@ class DocumentRefView(View):
     hidden_chars: int
     hidden_exact: bool
     tracked_changes: bool
+
+
+class CancelStepView(View):
+    """M39 D7: what a cancel stopped or left for one step (`gawe.core.cancel.step_state`)."""
+
+    step_id: str
+    state: Literal[
+        "confirmed",
+        "disputed",
+        "uncertain",
+        "running",
+        "completed_read",
+        "failed_read",
+        "not_sent",
+        "stopped",
+    ]
+
+
+class CancelView(View):
+    """M39 D7: a cancel's outcome and each step's state. The cancel's response is a snapshot;
+    the run view carries the same block, updated until every step has a final state."""
+
+    outcome: Literal["cancelled", "pending", "already_finished"]
+    steps: tuple[CancelStepView, ...]
 
 
 class RunView(View):
@@ -171,6 +212,8 @@ class RunView(View):
     created_at: datetime
     completed_at: datetime | None
     steps: tuple[StepView, ...]
+    # M39 D7: set once a cancel is registered (and on a cancel's own response).
+    cancel: CancelView | None = None
 
 
 class TypedFieldView(View):
@@ -353,7 +396,10 @@ class TraceApprovalView(View):
     decision: str | None = None
     decided_by: str | None = None
     decided_at: datetime | None = None
-    audited: bool  # its request and (a person's) decision are in the audit trail
+    request_seq: int | None = None  # M39 D3: the step's request order; the latest counts
+    voided_at: datetime | None = None  # M39 D3: voided after it was approved, and why
+    void_reason: str | None = None
+    audited: bool  # its request, (a person's) decision and any voiding are in the audit trail
 
 
 class TraceAttemptView(View):
@@ -361,6 +407,7 @@ class TraceAttemptView(View):
     status: str
     operation_key: str
     action_hash: str | None  # the hash the key was derived from; None when it matches none
+    generation: int | None = None  # M39 D5: the authorization generation of the key
     error: str | None = None
     output_hash: str | None = None
     started_at: datetime
@@ -377,7 +424,9 @@ class TraceReadbackView(View):
     operation_key: str
     plan_version: int
     action_hash: str
+    generation: int = 0  # M39 D5: the authorization generation it was sent under
     current: bool
+    superseded: bool = False  # an earlier generation's intent, replaced by asking again
     outcome: str | None = None
     code: str | None = None
 
@@ -395,6 +444,7 @@ class StepTraceView(View):
     args_hash: str | None  # hash of the resolved arguments, never the arguments
     action_hash: str | None
     superseded_hashes: tuple[str, ...] = ()  # earlier hashes a recipient change replaced
+    generation: int = 0  # M39 D5: how many times its authorization was invalidated
     decision: TraceDecisionView | None = None
     approvals: tuple[TraceApprovalView, ...] = ()
     attempts: tuple[TraceAttemptView, ...] = ()

@@ -15,7 +15,12 @@ from gawe.core.record_changes import (
 from gawe.core.runs import RunRecord
 from gawe.core.sources import SourceError
 
-REFUSAL_CODES = frozenset({"record_changed", "event_changed"})
+# M39 D6: a governed apply refused at commit (people read under the tenant lock). Recorded like a
+# revision refusal, as proof nothing was applied; the resolver maps each code to its next step.
+GOVERNED_REFUSALS = frozenset(
+    {"proposer_lost", "approver_lost", "approval_void", "authority_unreadable"}
+)
+REFUSAL_CODES = frozenset({"record_changed", "event_changed", *GOVERNED_REFUSALS})
 RecordRead = Callable[[str, RunRecord], tuple[Mapping[str, Any], str] | None]
 # M37: the file the run's contract points at now, as (document id, version id); ids only, no
 # download. None when there's nothing to compare (the run read no file from this system).

@@ -12,6 +12,8 @@ import { Person } from "@/components/Person";
 import { Shell } from "@/components/Shell";
 import { PolicyBadge, StatusBadge } from "@/components/StatusBadge";
 import { StepDecision } from "@/components/StepDecision";
+import { StepVoids } from "@/components/StepVoids";
+import { CancelSummary } from "@/components/CancelSummary";
 import { ApiError } from "@/lib/api-client";
 import { conditionsNote, isFinished, relativeTime, shortHash } from "@/lib/format";
 import { handoffSummary } from "@/lib/handoff-view";
@@ -40,6 +42,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
   const people = await lookUpPeople(client.people, [
     run.acting_user_id,
     ...run.steps.map((step) => step.decision?.decided_by),
+    ...run.steps.flatMap((step) => (step.voided_approvals ?? []).map((v) => v.decided_by)),
   ]);
   const finished = isFinished(run.status);
   const canControl = me.user_id === run.acting_user_id || me.roles.includes("admin");
@@ -77,6 +80,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
           <Link href="/approvals">Open the inbox</Link> as someone with the named role to mark it.
         </p>
       )}
+      <CancelSummary cancel={run.cancel} />
       {canControl && !finished && <RunControls runId={run.run_id} />}
       <h2>Steps</h2>
       {run.steps.length === 0 ? (
@@ -97,6 +101,7 @@ export default async function RunPage({ params }: { params: Promise<{ id: string
                 <td>
                   <StatusBadge status={step.status} />
                   <StepDecision decision={step.decision} people={people} />
+                  <StepVoids step={step} people={people} />
                   {step.error && <div className="muted">{documentRefusal(step.error) ?? step.error}</div>}
                   {!undoCards[index] && <div className="muted">This action cannot be undone.</div>}
                   {step.handoff && <div className="muted">{handoffSummary(step.handoff, step.status)}</div>}

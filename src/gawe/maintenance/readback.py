@@ -13,10 +13,11 @@ repeated hand-off is harmless because the orchestrator drives each run once at a
 """
 
 from collections.abc import Callable
+from datetime import timedelta
 
 from gawe.core.maintenance import MaintenanceJob, run_target
 from gawe.core.statemachine import RunStatus
-from gawe.core.verification import READBACK_KIND, VerificationResolver
+from gawe.core.verification import READBACK_KIND, READMIT, VerificationResolver
 
 KIND = READBACK_KIND
 _RESOLVED = {
@@ -28,6 +29,8 @@ _RESOLVED = {
     "recipient_changed": "refreshed",
 }
 _UNPLANNED = frozenset({RunStatus.CREATED, RunStatus.PLANNING})
+# How far a released re-admissible intent moves on, so it isn't picked up again at once.
+READMIT_INTERVAL = timedelta(seconds=30)
 
 
 class ReadbackJobs:
@@ -50,7 +53,9 @@ class ReadbackJobs:
             step = r.steps.get(target.run_id, target.step_id)
             if step.action_hash != target.action_hash:
                 return "skipped"  # the resolver selects jobs by the step's current action
-            r.resolve(step, owned=job)  # read-only; raises JobConflictError if superseded
+            # Read-only; raises JobConflictError if superseded.
+            if r.resolve(step, owned=job) == READMIT:
+                return self._readmit(job, target.run_id)
         current = r.jobs.get(job.tenant_id, job.job_id)
         assert current is not None
         if current.result is None:
@@ -64,3 +69,16 @@ class ReadbackJobs:
         if before is None:
             return _RESOLVED[current.result["outcome"]] if current.result else "still_waiting"
         return "continued" if current.continued else "pending_continuation"
+
+    def _readmit(self, job: MaintenanceJob, run_id: str) -> str:
+        """Hand an intent proven unsent back to the run's driver (M39 D2). This handler has no
+        executor, so it releases the intent in one write (no owner, no result, due one interval
+        on) and asks the driver to continue the run, which admits the write again."""
+        r = self._resolver
+        current = r.jobs.get(job.tenant_id, job.job_id)
+        assert current is not None
+        if current.lease_owner == job.lease_owner:
+            due = min(r.clock() + READMIT_INTERVAL, current.deadline)
+            r.change(current, lease_owner=None, lease_until=None, due_at=max(current.due_at, due))
+        self._continue(run_id)
+        return "readmitted"

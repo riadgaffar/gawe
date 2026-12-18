@@ -3,7 +3,7 @@
 change applied. People changes exist only in OIDC mode, so there is no memory store (D9)."""
 
 import uuid
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -24,7 +24,9 @@ from gawe.auth.people_changes import (
     propose,
     run_id_for,
 )
+from gawe.core.governed import Fence
 from gawe.db.bind import Bind, connection_for
+from gawe.db.maintenance_store import lock_job
 
 _REFUSED = "GP001"  # apply_people_change's refusals carry their code as the message
 _END_STATES = frozenset({"rejected", "expired", "cancelled", "superseded", "refused"})
@@ -125,11 +127,14 @@ class PostgresPeopleChanges:
         with connection_for(self._bind) as conn:
             return members(conn, tenant_id)
 
-    def get(self, tenant_id: str, change_id: str) -> PeopleChange | None:
+    def get(self, tenant_id: str, change_id: str, *, locked: bool = False) -> PeopleChange | None:
+        """`locked` reads under the tenant lock (M39 D6): an apply that held it has finished."""
         cid = _uuid(change_id)
         if cid is None:
             return None
         with connection_for(self._bind) as conn:
+            if locked:
+                lock_tenant(conn, tenant_id)
             row = (
                 conn.execute(
                     text(
@@ -308,16 +313,53 @@ class PostgresPeopleChanges:
             )
         return from_row(row), proposal
 
-    def apply(self, change_id: str) -> int:
-        """Applies one recorded change through the database function, in its own transaction
-        (the function takes the tenant lock, then the person's). Returns the person's new
-        revision, or raises `PeopleChangeRefused` with the function's code; the change is then
-        still `proposed` and the caller settles it."""
+    def apply_immediate(self, change_id: str) -> int:
+        """Applies a change that has no run (M33's immediate removals and disables) through the
+        database function, with no fence: the function refuses a run-backed change called this
+        way (`fence_required`). Returns the person's new revision, or raises
+        `PeopleChangeRefused` with the function's code; the change is then still `proposed`
+        and the caller settles it."""
+        return self._call(change_id, None)
+
+    def apply(self, change_id: str, *, fence: Fence, clock: Callable[[], datetime]) -> int:
+        """Applies a run-backed change under its write intent's fence (M39 D6), in one
+        transaction: the tenant lock, the intent's row lock, then the time, then the function,
+        which checks the fence with that time and takes the tenant lock again (already held).
+        A failed fence raises `PeopleChangeRefused("dispatch_fenced")`; nothing is applied."""
+        return self._call(change_id, (fence, clock))
+
+    def _call(self, change_id: str, fenced: tuple[Fence, Callable[[], datetime]] | None) -> int:
         try:
             with connection_for(self._bind) as conn, conn.begin_nested():
+                if fenced is None:
+                    return int(
+                        conn.execute(
+                            text("SELECT apply_people_change(CAST(:id AS uuid))"),
+                            {"id": change_id},
+                        ).scalar_one()
+                    )
+                fence, clock = fenced
+                tenant = conn.execute(
+                    text("SELECT CAST(tenant_id AS text) FROM people_changes "
+                         "WHERE id = CAST(:id AS uuid)"),
+                    {"id": change_id},
+                ).scalar_one_or_none()  # fmt: skip
+                if tenant is not None:
+                    lock_tenant(conn, tenant)
+                lock_job(conn, fence.job_id)
                 return int(
                     conn.execute(
-                        text("SELECT apply_people_change(CAST(:id AS uuid))"), {"id": change_id}
+                        text(
+                            "SELECT apply_people_change(CAST(:id AS uuid), :job, :owner, "
+                            "CAST(:generation AS integer), :now)"
+                        ),
+                        {
+                            "id": change_id,
+                            "job": fence.job_id,
+                            "owner": fence.lease_owner,
+                            "generation": fence.generation,
+                            "now": clock(),
+                        },
                     ).scalar_one()
                 )
         except DBAPIError as exc:

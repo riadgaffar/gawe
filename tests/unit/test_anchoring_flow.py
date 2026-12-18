@@ -142,7 +142,9 @@ def test_the_anchor_covers_the_approval_closed_by_the_run_ending(tmp_path: Path)
     _cancel_with_open_approval(f)
     record = FileAnchorSink(tmp_path / "anchors.jsonl").get("run1")
     assert record is not None
-    assert f.audit_types()[-1] == "approval.closed"
+    # M39 D7: the approval is closed before the run turns terminal, so the run's own event is
+    # last, and the anchor covers both.
+    assert f.audit_types()[-2:] == ["approval.closed", "run.cancelled"]
     assert record.point.seq == len(f.audit.events("run1"))
 
 

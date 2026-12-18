@@ -28,6 +28,9 @@ KINDS = frozenset(
         "target.invoked",
         "target.accepted",
         "readback.observed",
+        # M39 S6: a cancel's registration and every admission, both inside the cancel gate
+        "stop.registered",
+        "admitted",
     }
 )
 

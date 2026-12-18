@@ -32,6 +32,7 @@ With GAWE_STORE=memory nothing survives a restart; it is for local demos only.
 import importlib
 import logging
 import os
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -41,7 +42,7 @@ from gawe.api.auth import TokenAuthenticator
 from gawe.api.background import ThreadBackground
 from gawe.api.people import People
 from gawe.api.throttle import DEFAULT_LIMIT, DEFAULT_WINDOW_SECONDS, FailureThrottle
-from gawe.api.wiring import AppBundle, assemble, memory_stores, postgres_stores
+from gawe.api.wiring import AppBundle, Stores, assemble, memory_stores, postgres_stores
 from gawe.core.policy.signing import PolicySigner
 from gawe.core.review import ReviewKey
 from gawe.maintenance.settings import MaintenanceSettings, SettingsError
@@ -151,14 +152,33 @@ def _oidc_from_env(engine: Any) -> tuple[Any, Any]:
     return authenticator, SignInFlow(engine, providers, sessions, client)
 
 
+def auth_mode() -> str:
+    auth_kind = os.environ.get("GAWE_AUTH", "tokens").strip().lower()
+    if auth_kind not in ("tokens", "oidc"):
+        raise ConfigError("GAWE_AUTH must be 'tokens' or 'oidc'")
+    return auth_kind
+
+
+def with_authority(stores: Stores, auth_kind: str) -> tuple[Stores, TokenAuthenticator | None]:
+    """M39 D1's authority reader for the configured sign-in mode, shared by the API and the
+    standalone maintenance command, so both re-read people the same way. Token mode reads the
+    token file; OIDC mode reads the people tables (set by `postgres_stores`). A mode that
+    can't provide one stops startup: without it no write would be checked."""
+    token_auth = None
+    if auth_kind == "tokens":
+        token_auth = TokenAuthenticator.from_file(Path(_required("GAWE_API_TOKENS_FILE")))
+        stores = replace(stores, authority=token_auth.authority())
+    if stores.authority is None:
+        raise ConfigError(f"GAWE_AUTH={auth_kind} provides no authority reader")
+    return stores, token_auth
+
+
 def create_app_from_env() -> Any:
     from gawe.api.app import create_app
 
     bundle = _load_bundle(_required("GAWE_APP"))
     provider = _provider_from_env()
-    auth_kind = os.environ.get("GAWE_AUTH", "tokens").strip().lower()
-    if auth_kind not in ("tokens", "oidc"):
-        raise ConfigError("GAWE_AUTH must be 'tokens' or 'oidc'")
+    auth_kind = auth_mode()
     store_kind = os.environ.get("GAWE_STORE", "postgres").strip().lower()
     if auth_kind == "oidc" and store_kind != "postgres":
         # D3: sessions, invites and links must survive a restart and be shared by workers.
@@ -208,6 +228,7 @@ def create_app_from_env() -> Any:
             fixtures.install(stores, fixture)
             fixture_run_id = fixture.run_id
         demo = demo_info(fixture_run_id)
+    stores, token_auth = with_authority(stores, auth_kind)
     service = assemble(
         bundle,
         stores=stores,
@@ -225,7 +246,8 @@ def create_app_from_env() -> Any:
     if auth_kind == "oidc":
         authenticator, sign_in = _oidc_from_env(engine)
     else:
-        authenticator = TokenAuthenticator.from_file(Path(_required("GAWE_API_TOKENS_FILE")))
+        assert token_auth is not None
+        authenticator = token_auth
     # M36 D7: names come from `users` on Postgres, whichever way people sign in; on the memory
     # store (token mode only) from the token file.
     if engine is not None:

@@ -414,13 +414,13 @@ def test_crash_boundaries_recover_without_dispatching_again(
     calls_at_crash = len(e.calls)
     monkeypatch.undo()
     e.clock.advance(seconds=31)
-    if boundary in {"intent", "attempt"}:
+    if boundary == "attempt":
         assert e.advance() is RunStatus.WAITING_VERIFICATION
         e.clock.advance(minutes=5)
         assert e.advance() is RunStatus.UNKNOWN
-    else:
+    else:  # M39 D2: an intent with no attempt is proven unsent, so it's re-admitted, sent once
         assert e.advance() is RunStatus.COMPLETED
-    assert len(e.calls) == calls_at_crash
+    assert len(e.calls) == calls_at_crash + (boundary == "intent")
 
 
 def test_evidence_is_tenant_scoped_and_has_only_text_digests(tmp_path: Path) -> None:
@@ -707,17 +707,32 @@ def test_stale_dispatcher_cannot_write_after_takeover_and_cancellation(
         e.clm.faults.fail_next()
         monkeypatch.setattr(executor, "_sleep", lambda _: takeover())
     else:
-        start = e.stores.executions.start
+        # The dispatcher stalls once its attempt has started. M39 D7: the start is admitted
+        # under the run's cancel gate, which another worker's cancel waits for, so the
+        # takeover lands just after the admission, before the dispatcher's next renewal.
+        start, renew = e.stores.executions.start, executor.verification.renew_dispatch
+        started: list[bool] = []
 
         def stalled_start(*args: Any, **kwargs: Any) -> Any:
-            result = start(*args, **kwargs)
-            takeover()
-            return result
+            started.append(True)
+            return start(*args, **kwargs)
+
+        def stalled_renew(*args: Any, **kwargs: Any) -> Any:
+            if started and len(started) == 1:
+                started.append(True)
+                takeover()
+            return renew(*args, **kwargs)
 
         monkeypatch.setattr(e.stores.executions, "start", stalled_start)
+        monkeypatch.setattr(executor.verification, "renew_dispatch", stalled_renew)
     assert e.advance() is RunStatus.CANCELLED
-    assert e.target.records() == []
-    assert len(e.calls) == (1 if boundary == "retry" else 0)
+    if boundary == "retry":
+        # M39 D2: the first attempt failed retryably, proven unsent, and the stale dispatcher's
+        # intent lease expired in its backoff, so the takeover re-admitted it: one send, by the
+        # new owner. The stale dispatcher, fenced by `renew_dispatch`, sends nothing more.
+        assert len(e.target.records()) == 1 and len(e.calls) == 2
+    else:
+        assert e.target.records() == [] and len(e.calls) == 0
 
 
 @pytest.mark.parametrize("boundary", ["result", "attempt"])

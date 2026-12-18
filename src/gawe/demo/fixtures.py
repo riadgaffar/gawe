@@ -98,7 +98,10 @@ def build(signer: PolicySigner) -> Fixture:
 
 def install(stores: Stores, fixture: Fixture) -> None:
     """Store the fixture's run, steps and events, each written once."""
-    stores.runs.add(fixture.run)
+    # A run is added live; its finish mark (M39 D7) is recorded by update, as the engine does.
+    stores.runs.add(fixture.run.model_copy(update={"finalized_at": None}))
+    if fixture.run.finalized_at is not None:
+        stores.runs.update(fixture.run.run_id, finalized_at=fixture.run.finalized_at)
     for step in fixture.steps:
         stores.steps.add(step)
     for event in fixture.events:

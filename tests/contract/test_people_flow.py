@@ -162,7 +162,7 @@ def test_a_removal_the_function_refuses_is_recorded_refused(
     t = make_tenant(pg_engine)
     people = service._people
     assert people is not None
-    real = people.store.apply
+    real = people.store.apply_immediate  # a removal applies at once, with no run (M39: no fence)
 
     def spare_leaves_first(change_id: str) -> int:
         # Between the proposal's check and the apply, the spare approver goes. The function's
@@ -174,7 +174,7 @@ def test_a_removal_the_function_refuses_is_recorded_refused(
             )
         return real(change_id)
 
-    monkeypatch.setattr(people.store, "apply", spare_leaves_first)
+    monkeypatch.setattr(people.store, "apply_immediate", spare_leaves_first)
     with pytest.raises(PeopleChangeRefused) as caught:
         service.propose_people_change(
             who(t, "adm"), ChangeRequest("roles", t["sec"], remove=("security_admin",))
@@ -399,14 +399,14 @@ def test_a_crash_after_applying_is_read_back_not_applied_again(
     blind = [False]
     real_apply, real_get = people.store.apply, people.store.get
 
-    def apply_then_crash(change_id: str) -> int:
+    def apply_then_crash(change_id: str, **fenced: Any) -> int:
         calls.append(change_id)
-        real_apply(change_id)
+        real_apply(change_id, **fenced)
         blind[0] = True  # the first read-back can't see the change either
         raise RuntimeError("the process died after the function committed")
 
-    def get(tenant_id: str, change_id: str) -> PeopleChange | None:
-        return None if blind[0] else real_get(tenant_id, change_id)
+    def get(tenant_id: str, change_id: str, **kw: Any) -> PeopleChange | None:
+        return None if blind[0] else real_get(tenant_id, change_id, **kw)
 
     monkeypatch.setattr(people.store, "apply", apply_then_crash)
     monkeypatch.setattr(people.store, "get", get)

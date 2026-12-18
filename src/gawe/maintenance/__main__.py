@@ -29,7 +29,14 @@ from datetime import UTC, datetime
 from typing import TextIO
 
 from gawe.anchoring.config import AnchorConfigError, sinks_from_env
-from gawe.api.main import ConfigError, _load_bundle, _required, review_key_from_env
+from gawe.api.main import (
+    ConfigError,
+    _load_bundle,
+    _required,
+    auth_mode,
+    review_key_from_env,
+    with_authority,
+)
 from gawe.api.wiring import AppBundle, Engine, Stores, build_engine, postgres_stores
 from gawe.core.old_grants import DEFAULT_NOTICE_DAYS, notice_period
 from gawe.core.policy.signing import PolicySigner, PolicySigningError
@@ -52,15 +59,15 @@ def _durable_stores() -> Stores:
 
     url, _ = app_database_url()
     # M33: the people sweep runs where the API runs people changes: OIDC mode.
-    people = os.environ.get("GAWE_AUTH", "tokens").strip().lower() == "oidc"
-    return postgres_stores(make_engine(url), people=people)
+    return postgres_stores(make_engine(url), people=auth_mode() == "oidc")
 
 
 def _engine(clock: Callable[[], datetime]) -> tuple[AppBundle, Stores, Engine]:
     """Raises a configuration error (ConfigError, SettingsError, ...) for the caller to report."""
     settings = MaintenanceSettings.from_env()
     bundle = _load_bundle(_required("GAWE_APP"))
-    stores = _durable_stores()
+    # M39 D1: the same authority reader the API installs, or no start at all.
+    stores, _ = with_authority(_durable_stores(), auth_mode())
     engine = build_engine(
         bundle,
         stores=stores,

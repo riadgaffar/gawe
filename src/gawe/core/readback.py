@@ -50,17 +50,26 @@ def digest_text(value: str) -> str:
     return sha256_hex(value.encode("utf-8"))
 
 
-def operation_identity(action_digest: str, plan_version: int) -> str:
-    """Same textual step/action in a different plan is a different operation."""
-    return sha256_hex(
-        canonical_json(
-            {
-                "domain": "gawe.write_operation.v1",
-                "action_hash": action_digest,
-                "plan_version": plan_version,
-            }
-        )
-    )
+def operation_identity(action_digest: str, plan_version: int, generation: int = 0) -> str:
+    """Same textual step/action in a different plan is a different operation, and so is the
+    same action authorized again after invalidation (M39 D5: its authorization generation).
+    Generation 0 gives exactly the identity every write had before M39."""
+    body: dict[str, Any] = {
+        "domain": "gawe.write_operation.v1",
+        "action_hash": action_digest,
+        "plan_version": plan_version,
+    }
+    if generation:
+        body["generation"] = generation
+    return sha256_hex(canonical_json(body))
+
+
+def generation_payload(tool: str, version: str, generation: int) -> dict[str, Any]:
+    """A read-back job's payload: the tool and version, and the generation above 0 (M39 D5)."""
+    payload: dict[str, Any] = {"tool": tool, "version": version}
+    if generation:
+        payload["generation"] = generation
+    return payload
 
 
 def job_identity(

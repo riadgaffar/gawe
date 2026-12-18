@@ -20,7 +20,7 @@ Who may do what:
 
 import contextlib
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -37,6 +37,7 @@ from gawe.api.errors import (
     NotFoundError,
     PeopleRefusedError,
     PeopleUnavailableError,
+    RunFinishedConflict,
     TooManyRequestsError,
 )
 from gawe.api.record_evidence import RecordPresenter
@@ -45,6 +46,8 @@ from gawe.api.schemas import (
     ApprovalView,
     AuditEventView,
     AuditVerificationView,
+    CancelStepView,
+    CancelView,
     ChangeView,
     CheckView,
     DecisionView,
@@ -70,6 +73,7 @@ from gawe.api.schemas import (
     ToolView,
     TypedFieldView,
     VerificationView,
+    VoidedApprovalView,
 )
 from gawe.api.settings_runs import SettingsChanges
 from gawe.auth.people_changes import STATES, PeopleChangeRefused
@@ -92,10 +96,13 @@ from gawe.core.approvals import (
     ApproverNotAuthorizedError,
     Decision,
     Principal,
+    RunFinishedError,
     SeparationOfDutiesError,
     step_decision,
 )
 from gawe.core.audit import AnchorPoint, AuditLog
+from gawe.core.cancel import CancelOutcome, step_state
+from gawe.core.cancel import cancel_outcome as finished_outcome
 from gawe.core.document_attempts import (
     AttemptStore,
     DocumentAttempt,
@@ -113,7 +120,7 @@ from gawe.core.records import (
     StepRecord,
     StepStore,
 )
-from gawe.core.registry import ToolNotFoundError, ToolRegistry
+from gawe.core.registry import RegistryError, ToolNotFoundError, ToolRegistry
 from gawe.core.review import (
     InMemoryReviewStore,
     ReviewAlreadyDecidedError,
@@ -129,7 +136,7 @@ from gawe.core.sources import BUSY, COVERAGE_CODES, DocumentRef, DocumentSource,
 from gawe.core.statemachine import RUN_TERMINAL, RunStatus, StepStatus
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 from gawe.core.verification import READBACK_KIND
-from gawe.engine.orchestrator import HandoffError, Orchestrator, RunBusyError
+from gawe.engine.orchestrator import HandoffError, Orchestrator
 from gawe.engine.recovery import resume_interrupted
 from gawe.llm.planner import MAX_OBJECTIVE_CHARS
 from gawe.maintenance.runner import MaintenanceRunner
@@ -599,6 +606,7 @@ class ApiService:
                 plan_version=run_target(j).plan_version,
                 operation_key=j.operation_key,
                 action_hash=run_target(j).action_hash,
+                generation=int(j.payload.get("generation", 0)),
                 deadline=j.deadline,
                 due_at=j.due_at,
                 outcome=j.result.get("outcome") if j.result else None,
@@ -616,6 +624,7 @@ class ApiService:
                     step is not None
                     and view.plan_version == run.plan_version
                     and view.action_hash == step.action_hash
+                    and view.generation == step.authorization_generation
                 ):
                     views[i] = view.model_copy(
                         update={
@@ -636,10 +645,9 @@ class ApiService:
     def cancel_run(self, who: Identity, run_id: str) -> RunView:
         run = self._own_run(who, run_id)
         self._require_owner_or_admin(who, run)
-        try:
-            return self._run_view(self._orch.cancel(run_id, by=who.user_id))
-        except RunBusyError as exc:
-            raise ConflictError(str(exc)) from exc
+        # The stored id, not the caller's spelling of it (M39 D7: one gate per run).
+        cancelled, outcome = self._orch.cancel(run.run_id, by=who.user_id)
+        return self._run_view(cancelled, cancel_outcome=outcome)
 
     def resume_run(self, who: Identity, run_id: str) -> RunView:
         """Ask for the run to be driven again (for example after a server restart)."""
@@ -650,7 +658,7 @@ class ApiService:
             for j in self._maintenance.for_run(run.tenant_id, run_id)
         )
         if run.status not in RUN_TERMINAL or pending_evidence:
-            self.kick(run_id)
+            self.kick(run.run_id)
         return self._run_view(run)
 
     # -- approvals ------------------------------------------------------------------------
@@ -704,6 +712,8 @@ class ApiService:
             raise ConflictError(str(exc)) from exc
         except (ApprovalExpiredError, ApprovalAlreadyDecidedError) as exc:
             raise ConflictError(str(exc)) from exc
+        except RunFinishedError as exc:
+            raise RunFinishedConflict(str(exc)) from exc
         self.kick(decided.run_id)
         step = self._find_step(decided.run_id, decided.step_id)
         if step is None:
@@ -770,7 +780,7 @@ class ApiService:
             raise ConflictError(code) from exc
         except StaleStateError as exc:
             raise ConflictError("not_waiting_for_a_person") from exc
-        self.kick(run_id)
+        self.kick(run.run_id)
         return self._handoff_view(run, marked)
 
     # -- next-day review -----------------------------------------------------------------
@@ -962,8 +972,11 @@ class ApiService:
             if run.status in RUN_TERMINAL:
                 self._anchorer.anchor_run(run)
 
-    def _run_view(self, run: RunRecord) -> RunView:
+    def _run_view(self, run: RunRecord, *, cancel_outcome: CancelOutcome | None = None) -> RunView:
+        """`cancel_outcome` is a cancel's own, for its response; otherwise a run with a
+        registered cancel reports it `cancelled` once the run is, else `pending` (M39 D7)."""
         steps: list[StepView] = []
+        cancel_states: list[CancelStepView] = []
         evidence = self._verification_views(run)
         approvals: dict[str, list[ApprovalRecord]] = {}
         for record in self._approval_store.for_run(run.run_id):
@@ -980,6 +993,8 @@ class ApiService:
                     if v.step_id == step.step_id
                     and v.plan_version == run.plan_version
                     and v.action_hash == step.action_hash
+                    # M39 D5: the current generation's intent, never a superseded one's.
+                    and v.generation == step.authorization_generation
                 ),
                 None,
             )
@@ -1022,8 +1037,20 @@ class ApiService:
                     decision=_decision_view(
                         step_decision(approvals.get(step.step_id, ()), step.action_hash)
                     ),
+                    voided_approvals=(voided := _voided_views(approvals.get(step.step_id, ()))),
+                    asking_again=bool(voided) and step.status is StepStatus.AWAITING_APPROVAL,
                 )
             )
+            if cancel_outcome is not None or run.cancel_requested_at is not None:
+                cancel_states.append(self._cancel_state(step, matched))
+        cancel: CancelView | None = None
+        if cancel_outcome is not None or run.cancel_requested_at is not None:
+            outcome: CancelOutcome = (
+                cancel_outcome
+                if cancel_outcome == "already_finished"
+                else finished_outcome(run)  # D7: `cancelled` only once the run is finished
+            )
+            cancel = CancelView(outcome=outcome, steps=tuple(cancel_states))
         return RunView(
             run_id=run.run_id,
             objective=run.objective,
@@ -1043,7 +1070,23 @@ class ApiService:
             created_at=run.created_at,
             completed_at=run.completed_at,
             steps=tuple(steps),
+            cancel=cancel,
         )
+
+    def _cancel_state(self, step: StepRecord, matched: VerificationView | None) -> CancelStepView:
+        """One step's state in a cancel's block, by `gawe.core.cancel.step_state`."""
+        try:
+            write = self._registry.get(step.tool, step.tool_version).side_effect_class != "read"
+        except RegistryError:
+            write = True  # an unregistered tool is never taken for a harmless read
+        attempts = (
+            self._executions.attempts(step.run_id, step.step_id)
+            if self._executions is not None
+            else []
+        )
+        result = {"outcome": matched.outcome} if matched and matched.outcome else None
+        state = step_state(step.status, write=write, attempts=attempts, intent_result=result)
+        return CancelStepView(step_id=step.step_id, state=state)
 
     def _approval_view(
         self, record: ApprovalRecord, run: RunRecord, step: StepRecord
@@ -1184,6 +1227,24 @@ def _event_view(event: AuditEvent) -> AuditEventView:
         hash=event.hash,
         ts=event.ts,
     )
+
+
+def _voided_views(records: Iterable[ApprovalRecord]) -> tuple[VoidedApprovalView, ...]:
+    """M39 D3: the step's voided approvals, oldest first."""
+    out = []
+    for r in sorted(records, key=lambda r: (r.request_seq or 0, r.requested_at)):
+        if r.voided_at is None or r.void_reason is None:
+            continue
+        assert r.decided_by is not None and r.decided_at is not None
+        out.append(
+            VoidedApprovalView(
+                decided_by=r.decided_by,
+                decided_at=r.decided_at,
+                voided_at=r.voided_at,
+                reason=r.void_reason,
+            )
+        )
+    return tuple(out)
 
 
 def _decision_view(record: ApprovalRecord | None) -> DecisionView | None:

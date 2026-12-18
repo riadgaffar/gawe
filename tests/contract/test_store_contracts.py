@@ -160,9 +160,10 @@ def test_approval_round_trips_and_is_listed(backend: Backend) -> None:
         resolved_args={"delivery": {"mailboxes": ["a@b.example"]}},
     )
     backend.approvals.add(record)
-    assert backend.approvals.get(record.approval_id) == record
-    assert backend.approvals.for_step(backend.run_id, "s1") == [record]
-    assert record in backend.approvals.open_approvals()
+    stored = record.model_copy(update={"request_seq": 1})  # M39: the store numbers requests
+    assert backend.approvals.get(record.approval_id) == stored
+    assert backend.approvals.for_step(backend.run_id, "s1") == [stored]
+    assert stored in backend.approvals.open_approvals()
     assert backend.approvals.for_step(backend.run_id, "other") == []
 
 
@@ -199,12 +200,8 @@ def test_the_system_closes_an_approval_by_rejecting_it(backend: Backend) -> None
     add_step(backend)
     record = approval(backend)
     backend.approvals.add(record)
-    closed = backend.approvals.record_decision(
-        record.approval_id,
-        decided_by=SYSTEM_ACTOR,
-        decision="rejected",
-        comment="run_cancelled",
-        decided_at=T0 + timedelta(minutes=5),
+    closed = backend.approvals.record_system_closure(
+        record.approval_id, reason="run_cancelled", decided_at=T0 + timedelta(minutes=5)
     )
     assert backend.approvals.get(record.approval_id) == closed
     assert (closed.decision, closed.decided_by, closed.comment) == (
@@ -304,8 +301,10 @@ def test_an_older_plans_approvals_never_show(backend: Backend) -> None:
     add_step(backend, "s1")
     new = approval(backend, "s1", requested_at=T0 + timedelta(minutes=5))
     backend.approvals.add(new)
-    assert backend.approvals.for_run(backend.run_id) == [new]
-    assert backend.approvals.for_step(backend.run_id, "s1") == [new]
+    # M39: the new plan's step is a new row, so its first request is numbered 1 again.
+    stored = new.model_copy(update={"request_seq": 1})
+    assert backend.approvals.for_run(backend.run_id) == [stored]
+    assert backend.approvals.for_step(backend.run_id, "s1") == [stored]
 
 
 def test_unknown_approval_ids(backend: Backend) -> None:

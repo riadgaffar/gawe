@@ -35,6 +35,7 @@ from gawe.connectors.base import ConnectorError
 from gawe.core.approvals import ApprovalRecord
 from gawe.core.audit import AuditLog
 from gawe.core.executor import ToolCall, ToolImplementation
+from gawe.core.governed import FENCE_REQUIRED, NOT_APPLIED
 from gawe.core.models import Plan, PlanStep, ToolManifest
 from gawe.core.policy.rules import Rule
 from gawe.core.preparation import PreparationError, PreparedAction
@@ -209,8 +210,10 @@ class PeopleRuns:
 
     def tool(self) -> ToolImplementation:
         def apply(args: Mapping[str, Any], call: ToolCall) -> Mapping[str, Any]:
+            if call.fence is None:
+                raise ConnectorError(FENCE_REQUIRED)
             try:
-                revision = self.store.apply(args["change_id"])
+                revision = self.store.apply(args["change_id"], fence=call.fence, clock=self.clock)
             except PeopleChangeRefused as exc:
                 # The function's transaction rolled back: nothing was applied.
                 raise ConnectorError(exc.code) from exc
@@ -283,7 +286,9 @@ class PeopleRuns:
                 "through_run": run_id,
                 **{k: v for k, v in args.items() if k not in ("change_id", "tenant_id")},
             }
-            change = self.store.get(str(args["tenant_id"]), change_id)
+            # Under the tenant lock: an apply that held it has committed or rolled back, and
+            # once recovery owns the intent no earlier worker's apply passes its fence (D6).
+            change = self.store.get(str(args["tenant_id"]), change_id, locked=True)
             if change is None:
                 return ReadbackResult("unavailable", expected=expected)
             values = _values(change)
@@ -305,8 +310,14 @@ class PeopleRuns:
                     observed=observed,
                     output={"change_id": change_id, "state": "applied"},
                     facts=facts,
+                    code="readback_agreed",
                 )
-            # Still proposed: not done. Applied through another step or approval: a disagreement.
+            if change.state == "proposed":
+                # Read under the lock after the takeover: proof it wasn't applied (D6).
+                return ReadbackResult(
+                    "disagreement", expected=expected, observed=observed, code=NOT_APPLIED
+                )
+            # Applied through another step or approval, or settled: a disagreement.
             return ReadbackResult("disagreement", expected=expected, observed=observed)
 
         return read
@@ -367,7 +378,7 @@ class PeopleRuns:
         """A change that only takes away, applied in the request through the same function and
         recorded `applied`, or settled `superseded`/`refused` with the function's code."""
         try:
-            self.store.apply(change.id)
+            self.store.apply_immediate(change.id)
         except PeopleChangeRefused as exc:
             state = "superseded" if exc.code in SUPERSEDED else "refused"
             self.store.settle(change.id, state, exc.code)
@@ -376,14 +387,20 @@ class PeopleRuns:
         assert done is not None
         return done
 
-    def finished(self, run: RunRecord) -> None:
+    def finished(self, run: RunRecord) -> bool:
         """Settle the run's change from how the run ended (D7). An applied change was marked by
-        the function; anything else that is still proposed is settled here."""
+        the function; anything else that is still proposed is settled here. False while the
+        apply is still being read back (M39 D7): its read-back decides, and finishes the run."""
         if run.profile != PROFILE or run.status not in RUN_TERMINAL:
-            return
+            return True
         change = self.store.by_run(run.tenant_id, run.run_id)
         if change is None or change.state != "proposed":
-            return
+            return True
+        try:
+            if self.steps.get(run.run_id, STEP_ID).status is StepStatus.AWAITING_READBACK:
+                return False
+        except StepNotFoundError:
+            pass
         state, code = self._outcome(run)
         if self.store.settle(change.id, state, code):
             self.audit.record(
@@ -392,6 +409,7 @@ class PeopleRuns:
                 ACTOR,
                 {"change_id": change.id, "state": state, "code": code},
             )
+        return True
 
     def _outcome(self, run: RunRecord) -> tuple[str, str | None]:
         try:

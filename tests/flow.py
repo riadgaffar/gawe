@@ -7,6 +7,7 @@ from typing import Any
 
 from gawe.core.approvals import ApprovalService, InMemoryApprovalStore, Principal
 from gawe.core.audit import AuditLog, InMemoryAuditStore
+from gawe.core.cancel import InMemoryCancelGate
 from gawe.core.executor import Executor, RetryPolicy, ToolCall, ToolImplementation
 from gawe.core.models import PolicyDecision, ToolManifest
 from gawe.core.policy.engine import RuleEngine
@@ -95,6 +96,7 @@ class Flow:
             load_rules(FIXTURES / "example_policies.yaml", manifests=tuple(TOOLS.values())),
             signer(),
         )
+        self.gate = InMemoryCancelGate()  # M39 D7: one gate, as wiring shares it
         self.approval_store = InMemoryApprovalStore()
         self.approvals = ApprovalService(
             self.approval_store,
@@ -102,6 +104,7 @@ class Flow:
             self.audit,
             clock=self.clock,
             default_ttl=timedelta(hours=1),
+            gate=self.gate,
         )
         self.connector = FakeConnector()
         tools: dict[str, ToolImplementation] = {name: self.connector for name in TOOLS}
@@ -119,6 +122,7 @@ class Flow:
             lease=lease,
             clock=self.clock,
             sleep=self.sleeps.append,
+            gate=self.gate,
         )
 
     def judge(

@@ -34,6 +34,12 @@ class ConflictError(ApiError):
     code = "conflict"
 
 
+class RunFinishedConflict(ConflictError):
+    """M39 D7: the run has ended or has a cancel registered, so its approval can't be decided."""
+
+    code = "run_finished"
+
+
 class UnauthorizedError(ApiError):
     status = 401
     code = "unauthorized"

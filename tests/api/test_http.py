@@ -191,7 +191,8 @@ def test_cancel_resume_and_audit() -> None:
     events = c.http.get(f"/v1/runs/{run_id}/audit", headers=c.h("alice")).json()
     types = [e["type"] for e in events]
     assert types[0] == "run.created" and "run.cancelled" in types
-    assert types[-1] == "approval.closed"  # the open approval is closed when the run is cancelled
+    # The open approval is closed as the run is cancelled, before it turns terminal (M39 D7).
+    assert types[-2:] == ["approval.closed", "run.cancelled"]
     verdict = c.http.get(f"/v1/runs/{run_id}/audit/verify", headers=c.h("alice")).json()
     assert verdict["ok"] is True and verdict["checked"] == len(events)
 

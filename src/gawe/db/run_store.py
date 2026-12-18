@@ -11,15 +11,22 @@ the UPDATE. Exactly one concurrent caller wins; the rest get StaleRunError.
 
 import json
 from collections.abc import Collection
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from gawe.core.models import Plan, PolicyDecision
-from gawe.core.runs import RunNotFoundError, RunRecord, StaleRunError, check_update_fields
+from gawe.core.runs import (
+    RunNotFoundError,
+    RunRecord,
+    StaleRunError,
+    check_set_once,
+    check_update_fields,
+)
 from gawe.core.sources import DocumentRef
-from gawe.core.statemachine import RunStatus, check_run_transition
+from gawe.core.statemachine import RUN_TERMINAL, RunStatus, check_run_transition
 from gawe.db.bind import Bind, connection_for
 
 _UNIQUE_VIOLATION = "23505"
@@ -30,6 +37,7 @@ _COLUMNS = (
     "r.status, r.document, r.findings_schema_id, r.findings, r.decisions, r.error, "
     "r.created_at, r.completed_at, r.current_plan_version AS plan_version, r.source_id, "
     "r.model_mode, r.settings_version, r.document_ref, "
+    "r.cancel_requested_at, r.cancel_requested_by, r.finalized_at, "
     "(SELECT p.steps FROM plans p WHERE p.run_id = r.id AND p.version = r.current_plan_version) "
     "AS plan_steps, "
     "(SELECT p.planner_model FROM plans p "
@@ -52,6 +60,20 @@ _LIST_BY_STATUS = text(
     f"SELECT {_COLUMNS} FROM runs r WHERE r.status = ANY(CAST(:statuses AS text[])) "
     "ORDER BY r.created_at, r.id LIMIT :limit"
 )
+# M39 D7: runs to finish, for the run_finish sweep and startup recovery.
+_UNFINISHED = text(
+    f"SELECT {_COLUMNS} FROM runs r WHERE "
+    "(r.status = ANY(CAST(:terminal AS text[])) AND r.finalized_at IS NULL) OR "
+    "(r.status <> ALL(CAST(:terminal AS text[])) AND r.cancel_requested_at IS NOT NULL) "
+    "ORDER BY r.created_at, r.id LIMIT :limit"
+)
+_UNFINISHED_AFTER = text(
+    f"SELECT {_COLUMNS} FROM runs r WHERE "
+    "((r.status = ANY(CAST(:terminal AS text[])) AND r.finalized_at IS NULL) OR "
+    "(r.status <> ALL(CAST(:terminal AS text[])) AND r.cancel_requested_at IS NOT NULL)) "
+    "AND (r.created_at, r.id) > (:after_at, CAST(:after_id AS uuid)) "
+    "ORDER BY r.created_at, r.id LIMIT :limit"
+)
 _INSERT = text(
     "INSERT INTO runs (id, tenant_id, acting_user_id, roles, objective, profile, status, "
     "document, source_id, model_mode, settings_version, document_ref, created_at) VALUES "
@@ -67,7 +89,8 @@ _UPDATE = text(
     "UPDATE runs SET status = :to, document = :document, findings_schema_id = :schema_id, "
     "findings = CAST(:findings AS jsonb), decisions = CAST(:decisions AS jsonb), "
     "error = :error, completed_at = :completed_at, current_plan_version = :plan_version, "
-    "updated_at = now() "
+    "cancel_requested_at = :cancel_at, cancel_requested_by = :cancel_by, "
+    "finalized_at = :finalized_at, updated_at = now() "
     "WHERE id = CAST(:run_id AS uuid) AND status = :current"
 )
 
@@ -102,6 +125,9 @@ def _to_record(row: Any) -> RunRecord:
         document_ref=(
             DocumentRef(**row["document_ref"]) if row["document_ref"] is not None else None
         ),
+        cancel_requested_at=row["cancel_requested_at"],
+        cancel_requested_by=row["cancel_requested_by"],
+        finalized_at=row["finalized_at"],
     )
 
 
@@ -114,6 +140,8 @@ class PostgresRunStore:
     def add(self, run: RunRecord) -> None:
         if run.plan is not None or run.plan_version != 0:
             raise ValueError("a run is added without a plan; the plan is saved by update()")
+        if run.cancel_requested_at is not None or run.finalized_at is not None:
+            raise ValueError("a run is added live; a cancel or finish is recorded by update()")
         params = {
             "run_id": run.run_id,
             "tenant_id": run.tenant_id,
@@ -177,6 +205,19 @@ class PostgresRunStore:
             )
         return [_to_record(row) for row in rows]
 
+    def unfinished(
+        self, *, limit: int = 200, after: tuple[datetime, str] | None = None
+    ) -> list[RunRecord]:
+        terminal = sorted(status.value for status in RUN_TERMINAL)
+        params: dict[str, Any] = {"terminal": terminal, "limit": limit}
+        query = _UNFINISHED
+        if after is not None:
+            query = _UNFINISHED_AFTER
+            params.update(after_at=after[0], after_id=after[1])
+        with connection_for(self._bind) as conn:
+            rows = conn.execute(query, params).mappings().all()
+        return [_to_record(row) for row in rows]
+
     def transition(
         self, run_id: str, *, expected: RunStatus, to: RunStatus, **updates: Any
     ) -> RunRecord:
@@ -203,6 +244,7 @@ class PostgresRunStore:
             changed = RunRecord(
                 **{**current.model_dump(), **updates, "status": to or current.status}
             )
+            check_set_once(current, changed)
             if "plan" in updates:
                 self._save_plan(conn, current, changed)
             result = conn.execute(
@@ -220,6 +262,9 @@ class PostgresRunStore:
                     "error": changed.error,
                     "completed_at": changed.completed_at,
                     "plan_version": changed.plan_version,
+                    "cancel_at": changed.cancel_requested_at,
+                    "cancel_by": changed.cancel_requested_by,
+                    "finalized_at": changed.finalized_at,
                 },
             )
             if result.rowcount != 1:

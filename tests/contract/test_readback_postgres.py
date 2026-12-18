@@ -127,15 +127,12 @@ def test_committed_crash_boundaries_recover_without_another_write(
     w.clock.advance(seconds=31)
     w.service = w.load()  # entirely new stores, closures, adapters and orchestrator
     result = w.service._orch.advance(w.run_id)
-    if boundary == "intent":
-        assert result.status is RunStatus.WAITING_VERIFICATION
-        w.clock.advance(minutes=5)
-        assert w.service._orch.advance(w.run_id).status is RunStatus.UNKNOWN
-    else:
-        assert result.status is RunStatus.COMPLETED
+    # M39 D2: at the `intent` boundary nothing was started, so the intent is proven unsent and
+    # re-admitted by the new process: sent exactly once, under the same intent and deadline.
+    assert result.status is RunStatus.COMPLETED
     assert w.job.deadline == deadline and w.job.continued
-    assert len(w.calls) == call_count
-    assert len(w.clm.operations.records()) == (0 if boundary == "intent" else 1)
+    assert len(w.calls) == call_count + (boundary == "intent")
+    assert len(w.clm.operations.records()) == 1
 
 
 def test_two_independent_drivers_resolve_one_durable_operation(
@@ -177,5 +174,8 @@ def test_stale_dispatcher_cannot_retry_after_independent_worker_cancels(
 
     monkeypatch.setattr(w.service._orch._executor, "_sleep", takeover)
     assert w.service._orch.advance(w.run_id).status is RunStatus.CANCELLED
-    assert len(w.calls) == 1
-    assert w.clm.operations.records() == []
+    # M39 D2: the first attempt failed retryably, proven unsent, and the stale dispatcher's
+    # intent lease expired in its backoff, so the other worker re-admitted it and sent once.
+    # The stale dispatcher, fenced by `renew_dispatch`, sends nothing more.
+    assert len(w.calls) == 2
+    assert len(w.clm.operations.records()) == 1

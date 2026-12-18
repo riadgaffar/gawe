@@ -90,7 +90,7 @@ Every error is `{"error": {"code": "...", "message": "..."}}`.
 | `GET /v1/runs/{id}/steps/{step_id}/trace` | any user in tenant | one step's records joined by hash and key, with any broken link named, see [Tracing a step](#tracing-a-step) |
 | `GET /v1/runs/{id}/steps/{step_id}/undo` | any user in tenant | captured undo record and later direct output consumers; see [Undoing a rating](#undoing-a-rating) |
 | `POST /v1/runs/{id}/steps/{step_id}/undo` | `case_manager` in tenant | request a separate, policy-checked reversal run; `201` with its run view |
-| `POST /v1/runs/{id}/cancel` | starter or `admin`, *service* (its own runs) | cancel (409 if a step is executing) |
+| `POST /v1/runs/{id}/cancel` | starter or `admin`, *service* (its own runs) | cancel: stops the run at the next admission and reports each step (`cancel`, see [Cancels and voided approvals](#cancels-and-voided-approvals-m39)) |
 | `POST /v1/runs/{id}/resume` | starter or `admin` | drive the run again, e.g. after a restart; `202` |
 | `GET /v1/runs/{id}/audit` | any user in tenant | audit events (type, actor, payload hash, chain hash) |
 | `GET /v1/runs/{id}/audit/verify` | any user in tenant | recompute the hash chain and check it against its anchor, see below |
@@ -525,6 +525,46 @@ code is in `approval.closed`. The step trace checks both against the stored text
 reason shows there as `approval_not_audited`. The run view shows the stored text without
 re-checking it.
 
+## Cancels and voided approvals (M39)
+
+**A cancel** is registered at once and stops the run at the next admission: no step starts, no
+approval is requested and no attempt begins after it. An invocation already admitted finishes.
+The response, and the run view from then on, carry `cancel`:
+
+| Field | What it holds |
+|---|---|
+| `outcome` | `cancelled` (the run is finished: cancelled, and its required bookkeeping done), `pending` (a step is still running, or the run's bookkeeping isn't done yet; the `run_finish` sweep finishes it), or `already_finished` (the run had ended; nothing registered) |
+| `steps` | each step's `state`, below |
+
+| `state` | Meaning |
+|---|---|
+| `confirmed` | a write sent and read back in agreement |
+| `disputed` | a write sent, and the target's evidence disagrees |
+| `uncertain` | a write that may have reached the target: not yet read back, or read back unknown |
+| `running` | admitted and not yet returned (only in a `pending` snapshot) |
+| `completed_read`, `failed_read` | a read that returned, or failed |
+| `not_sent` | a write proven never sent |
+| `stopped` | never admitted |
+
+The response is a snapshot; the run view updates until every step has a final state.
+`uncertain` can be final: a write whose read-back ended unknown stays `uncertain`. Deciding an
+approval of a run that has a cancel registered, or has ended, is a `409` with code
+`run_finished`.
+
+**A voided approval** no longer authorizes its step. Each step carries `voided_approvals`, oldest
+first, and `asking_again`:
+
+| Field | What it holds |
+|---|---|
+| `decided_by`, `decided_at` | who approved, and when |
+| `voided_at` | when GAWE voided it |
+| `reason` | `approver_lost`: the approver lost the authority it relied on before the step was sent; `ambiguous_order`: two requests tied, so neither counts |
+| `asking_again` (on the step) | `true` while the step waits for the fresh approval a void asked for |
+
+A voided approval never counts as `decision`. The fresh approval is a new request under the
+step's next authorization generation, and the send that follows uses that generation's key (see
+[Tracing a step](#tracing-a-step)).
+
 ## People and names (M36)
 
 Records keep user ids. The UI shows people by name through one lookup:
@@ -756,19 +796,22 @@ is a `404`.
 | `tool`, `tool_version`, `status`, `error` | the step |
 | `args_hash`, `action_hash` | the hash of its resolved arguments, and its action hash |
 | `superseded_hashes` | earlier action hashes a recorded recipient change replaced |
+| `generation` | how many times the step's authorization was invalidated and asked again (M39) |
 | `decision` | outcome, rule ids, approver role, the hash it's bound to, `signature_valid`, and `audited` (its `policy.decided` event is in the trail) |
-| `approvals` | each approval: id, hash, `current` (bound to the current hash), role, who asked and when, the decision, who and when, `audited` (a person's decision and comment match `approval.decided`; a closure by GAWE and its code match `approval.closed`) |
-| `attempts` | each attempt: number, status, operation key, the hash that key derives from (`null` when none), error code, output hash, times |
+| `approvals` | each approval: id, hash, `current` (bound to the current hash), role, who asked and when, the decision, who and when, `request_seq` (the step's request order; the latest counts), `voided_at` and `void_reason` when voided, `audited` (a person's decision and comment match `approval.decided`; a closure by GAWE and its code match `approval.closed`; a void matches `approval.voided`) |
+| `attempts` | each attempt: number, status, operation key, the hash that key derives from (`null` when none), the generation of that key, error code, output hash, times |
 | `conditions` | the step's `condition.checked` events, counted by result |
 | `handoff` | the hand-off, if the step is prepare-only |
-| `readback` | each read-back job: id, operation key, plan version, hash, `current`, outcome and code |
+| `readback` | each read-back job: id, operation key, plan version, hash, `generation`, `current`, `superseded` (an earlier generation's intent), outcome and code |
 | `gaps` | each link that's missing or doesn't match, by code; empty when every link holds |
 
 The audit trail keeps only payload hashes, so the trace rebuilds the payload each record should
 have produced and looks its hash up; a record with no matching event is a gap. A recipient change
 (M16a) is the one legitimate way a step's hash changes: a hash is superseded only when an attempt
 or read-back job for it ended `recipient_changed`. Records bound to a superseded hash are shown,
-not current, and aren't gaps.
+not current, and aren't gaps. Likewise every generation's keys are joined (M39): an earlier
+generation's read-back job is `superseded`, not a gap, and a voided approval never counts as the
+approval a send relied on.
 
 | Gap | Meaning |
 |---|---|
@@ -878,9 +921,10 @@ A run that ends has its open approvals closed (rejected by `gawe.system`, audit 
 ## Independent write verification
 
 `GET /v1/runs/{id}/verification` returns tenant-protected verification records, including the
-plan/step identity, action hash, engine-derived operation key, original deadline, due time, outcome,
-protocol error (when present), and bounded
-expected/observed evidence. The same record appears on the corresponding step as `verification`.
+plan/step identity, action hash, engine-derived operation key, authorization `generation` (M39),
+original deadline, due time, outcome, protocol error (when present), and bounded
+expected/observed evidence. The record of the step's current generation appears on the step as
+`verification`; an earlier generation's stays in this list.
 Text such as email subject/body and CRM summaries is represented by digests. Audit events carry
 only an evidence digest and status/code, not this structured evidence.
 

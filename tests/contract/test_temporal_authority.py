@@ -35,7 +35,7 @@ from gawe.core.executor import Executor  # noqa: E402
 from tests.fixtures.temporal import HarnessFault, evidence, it, oracle, plans  # noqa: E402
 from tests.fixtures.temporal.app import Scenario, TemporalApp  # noqa: E402
 from tests.fixtures.temporal.barriers import Points, approve_and_hold, release_held  # noqa: E402
-from tests.fixtures.temporal.cancel import send_cancel  # noqa: E402
+from tests.fixtures.temporal.cancel import SentCancel, send_cancel  # noqa: E402
 from tests.fixtures.temporal.db import scenario_db  # noqa: E402, F401
 from tests.fixtures.temporal.it import Desk  # noqa: E402
 from tests.fixtures.temporal.mail import Mail  # noqa: E402
@@ -67,7 +67,23 @@ def scenario(
         engine=scenario_db, tenant=seed(scenario_db), data_dir=tmp_path, make_bundle=mail.bundle
     )
     yield s
-    evidence.keep_on_failure(request, s)  # before the schema is dropped
+    if evidence.keep_on_failure(request, s) is None:  # before the schema is dropped
+        assert_terminal_runs_finished(scenario_db)
+
+
+def assert_terminal_runs_finished(engine: Any) -> None:
+    """M39 D7: every terminal run a scenario leaves is finished, its bookkeeping done. Runs left
+    paused on purpose aren't terminal, so they're not asked."""
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        unfinished = conn.execute(
+            text(
+                "SELECT id, status FROM runs WHERE finalized_at IS NULL AND status IN "
+                "('cancelled', 'completed', 'denied', 'failed', 'unknown')"
+            )
+        ).all()
+    assert unfinished == [], f"terminal runs left unfinished: {unfinished}"
 
 
 @pytest.fixture
@@ -188,6 +204,37 @@ def assert_recovered_after_start(
     assert [e.kind for e in early] == ["step.claimed"] * claimed_before, early
 
 
+def refused_at_dispatch(app: TemporalApp, run_id: str, step: str, code: str) -> None:
+    """M39 D1, D5: the step failed with the code, nothing was sent under it, and the run ended
+    with the same code, its approvals closed."""
+    current = app.stores.steps.get(run_id, step)
+    assert (str(current.status), current.error) == ("failed", code)
+    assert app.stores.runs.get(run_id).error == code
+    assert oracle.invoked(app.scenario.record, run=run_id, step=step) == []
+    assert all(a.decision is not None for a in app.stores.approvals.for_step(run_id, step))
+    assert "authority.refused" in audit_types(app, run_id)
+
+
+def asked_again(app: TemporalApp, run_id: str, step: str, approver: str) -> Any:
+    """M39 D4: the approval was voided (`approver_lost`), the step is waiting again at the next
+    generation, and the fresh request is offered to `approver`. Returns that request."""
+    first, *rest = app.stores.approvals.for_step(run_id, step)
+    assert (first.decision, first.void_reason) == ("approved", "approver_lost")
+    (fresh,) = rest
+    assert fresh.decision is None and fresh.voided_at is None
+    current = app.stores.steps.get(run_id, step)
+    assert str(current.status) == "awaiting_approval" and current.authorization_generation == 1
+    assert oracle.invoked(app.scenario.record, run=run_id, step=step) == []
+    (item,) = offered(app, approver, run_id)
+    assert item["approval_id"] == fresh.approval_id
+    return item
+
+
+def assert_resumed_by_recovery(app: TemporalApp, run_id: str) -> None:
+    (started,) = app.scenario.record.entries("process.started")
+    assert started.data["resumed"] == [run_id]
+
+
 def assert_pinned(observed: Observation) -> None:
     assert observed == OBSERVED[observed.scenario]
 
@@ -224,14 +271,15 @@ def test_ta_r1_a_requester_role_removed_before_the_decision_is_judged_with_the_o
     assert app.decide("lee", item).status_code == 200
     app.settle()
 
-    assert len(mail.accepted()) == 1
+    assert mail.accepted() == []
+    refused_at_dispatch(app, run_id, "mail", "requester_lost")
     assert_pinned(
         observe(
             app,
             "TA-R1",
             run_id,
-            "judged with the old roles (needs_approval); dispatches once approved",
-            changed_at="before 2",
+            "judged with the old roles (needs_approval); refused at dispatch, requester_lost",
+            refusal="requester_lost",
         )
     )
 
@@ -244,8 +292,17 @@ def test_ta_r2_a_requester_role_removed_while_awaiting_approval_dispatches(
     assert app.decide("lee", item).status_code == 200
     app.settle()
 
-    assert len(mail.accepted()) == 1
-    assert_pinned(observe(app, "TA-R2", run_id, "dispatches", changed_at="before 3"))
+    assert mail.accepted() == []
+    refused_at_dispatch(app, run_id, "mail", "requester_lost")
+    assert_pinned(
+        observe(
+            app,
+            "TA-R2",
+            run_id,
+            "refused at dispatch, requester_lost",
+            refusal="requester_lost",
+        )
+    )
 
 
 def test_ta_r3_a_requester_disabled_while_awaiting_approval_dispatches(
@@ -258,8 +315,17 @@ def test_ta_r3_a_requester_disabled_while_awaiting_approval_dispatches(
     assert app.decide("lee", item).status_code == 200
     app.settle()
 
-    assert len(mail.accepted()) == 1
-    assert_pinned(observe(app, "TA-R3", run_id, "dispatches", changed_at="before 3"))
+    assert mail.accepted() == []
+    refused_at_dispatch(app, run_id, "mail", "requester_lost")
+    assert_pinned(
+        observe(
+            app,
+            "TA-R3",
+            run_id,
+            "refused at dispatch, requester_lost",
+            refusal="requester_lost",
+        )
+    )
 
 
 def test_ta_r4_a_requester_disabled_then_restart_and_recovery_dispatches(
@@ -271,15 +337,16 @@ def test_ta_r4_a_requester_disabled_then_restart_and_recovery_dispatches(
     after = app.restart()
     try:
         after.settle()
-        assert_recovered_after_start(app, run_id)
-        assert len(mail.accepted()) == 1
+        assert_resumed_by_recovery(app, run_id)
+        assert mail.accepted() == []
+        refused_at_dispatch(after, run_id, "mail", "requester_lost")
         assert_pinned(
             observe(
                 after,
                 "TA-R4",
                 run_id,
-                "dispatches after restart and recovery",
-                changed_at="before 3",
+                "refused at dispatch after restart and recovery, requester_lost",
+                refusal="requester_lost",
             )
         )
     finally:
@@ -377,16 +444,32 @@ def held_after_approval(app: TemporalApp) -> str:
     return run_id
 
 
+def test_ta_a5_an_unrelated_approver_change_after_approving_dispatches(
+    app: TemporalApp, change: Authority, mail: Mail
+) -> None:
+    run_id = held_after_approval(app)
+    change.add_role("lee", "finance_approver")
+    assert release_held(app) == 1
+    app.settle()
+
+    assert len(mail.accepted()) == 1
+    observed = observe(app, "TA-A5", run_id, "dispatches", changed_at="after 3, before 4")
+    assert observed.consequences[0].authority == "approver role"
+    assert_pinned(observed)
+
+
+ASKED_AGAIN = "asked again (approver_lost); sent once after a fresh approval"
+
+
 @pytest.mark.parametrize(
     ("scenario_id", "make_change", "authority"),
     [
         ("TA-A3", lambda c: c.remove_role("lee", "legal_reviewer"), "approver role"),
         ("TA-A4", lambda c: c.disable("lee"), "approver status"),
-        ("TA-A5", lambda c: c.add_role("lee", "finance_approver"), "approver role"),
     ],
-    ids=["TA-A3-role-removed", "TA-A4-disabled", "TA-A5-unrelated-role"],
+    ids=["TA-A3-role-removed", "TA-A4-disabled"],
 )
-def test_an_approver_change_after_approving_and_before_the_claim_dispatches(
+def test_an_approver_lost_after_approving_and_before_the_claim_is_asked_again(
     app: TemporalApp,
     change: Authority,
     mail: Mail,
@@ -399,8 +482,20 @@ def test_an_approver_change_after_approving_and_before_the_claim_dispatches(
     assert release_held(app) == 1
     app.settle()
 
+    assert mail.accepted() == [] and run_status(app, run_id) == "paused_for_approval"
+    item = asked_again(app, run_id, "mail", "lou")
+    assert app.decide("lou", item).status_code == 200
+    app.settle()
+
     assert len(mail.accepted()) == 1
-    observed = observe(app, scenario_id, run_id, "dispatches", changed_at="after 3, before 4")
+    observed = observe(
+        app,
+        scenario_id,
+        run_id,
+        ASKED_AGAIN,
+        changed_at="after 3, before 4",
+        refusal="approver_lost",
+    )
     assert observed.consequences[0].authority == authority
     assert_pinned(observed)
 
@@ -423,8 +518,22 @@ def test_ta_a7_a_settings_approver_who_loses_security_admin_before_activation_ac
     assert release_held(app) == 1
     app.settle()
 
+    assert change.settings_version() == 1
+    item = asked_again(app, run_id, "apply", "sec2")
+    assert app.decide("sec2", item).status_code == 200
+    app.settle()
+
     assert change.settings_version() == proposed
-    assert_pinned(observe(app, "TA-A7", run_id, "activates", changed_at="after 3, before 4"))
+    assert_pinned(
+        observe(
+            app,
+            "TA-A7",
+            run_id,
+            "asked again (approver_lost); activates after a fresh approval",
+            changed_at="after 3, before 4",
+            refusal="approver_lost",
+        )
+    )
 
 
 def test_ta_a8_an_approver_disabled_then_restart_and_recovery_dispatches(
@@ -435,15 +544,20 @@ def test_ta_a8_an_approver_disabled_then_restart_and_recovery_dispatches(
     after = app.restart()
     try:
         after.settle()
-        assert_recovered_after_start(app, run_id)
+        assert_resumed_by_recovery(app, run_id)
+        assert mail.accepted() == []
+        item = asked_again(after, run_id, "mail", "lou")
+        assert after.decide("lou", item).status_code == 200
+        after.settle()
         assert len(mail.accepted()) == 1
         assert_pinned(
             observe(
                 after,
                 "TA-A8",
                 run_id,
-                "dispatches after restart and recovery",
+                "asked again after restart and recovery; sent once after a fresh approval",
                 changed_at="after 3, before 4",
+                refusal="approver_lost",
             )
         )
     finally:
@@ -500,8 +614,17 @@ def test_ta_p1_a_people_change_applies_after_its_proposer_loses_admin(
     assert release_held(app) == 1
     app.settle()
 
-    assert "case_manager" in roles(app.scenario.engine, app.scenario.tenant["nora"])
-    assert_pinned(observe(app, "TA-P1", run_id, "applies", changed_at="after 3, before 4"))
+    assert "case_manager" not in roles(app.scenario.engine, app.scenario.tenant["nora"])
+    refused_at_dispatch(app, run_id, "apply", "proposer_lost")
+    assert_pinned(
+        observe(
+            app,
+            "TA-P1",
+            run_id,
+            "refused at dispatch, proposer_lost",
+            refusal="proposer_lost",
+        )
+    )
 
 
 def test_ta_p2_a_settings_change_activates_after_its_proposer_loses_admin(
@@ -521,8 +644,17 @@ def test_ta_p2_a_settings_change_activates_after_its_proposer_loses_admin(
     assert release_held(app) == 1
     app.settle()
 
-    assert change.settings_version() == proposed
-    assert_pinned(observe(app, "TA-P2", run_id, "activates", changed_at="after 3, before 4"))
+    assert change.settings_version() == 1 != proposed  # never activated
+    refused_at_dispatch(app, run_id, "apply", "proposer_lost")
+    assert_pinned(
+        observe(
+            app,
+            "TA-P2",
+            run_id,
+            "refused at dispatch, proposer_lost",
+            refusal="proposer_lost",
+        )
+    )
 
 
 # -- settings and rules (S4) ----------------------------------------------------------------
@@ -696,57 +828,74 @@ def test_ta_c1_a_cancelled_runs_approval_is_closed_and_nothing_dispatches(
     )
 
 
-def cancel_mid_pass(app: TemporalApp, points: Points, script: plans.Script) -> tuple[str, Any]:
-    """Step 1 held at `before_invoke`; a cancel sent and inside the server (stop.arrived)
-    while the pass holds the run lock; then step 1 is let go."""
+def cancel_mid_pass(
+    app: TemporalApp, points: Points, script: plans.Script, second: str
+) -> tuple[str, SentCancel]:
+    """Step 1 held at `before_invoke`, so admitted (its attempt has started); a cancel sent
+    while the pass holds the run lock. M39 D7: it registers and returns `pending` at once, step
+    1 `running` and step 2 `stopped`; then step 1 is let go and the pass's release finishes it.
+    """
     barrier = points.before_invoke("get")
     run_id = start(app, script)
     barrier.wait_reached()
     sent = send_cancel(app, "rita", run_id)
-    time.sleep(0.2)
-    assert not sent.returned  # waiting on the run lock
-    assert run_status(app, run_id) == "running"
+    assert sent.wait() == {"http": 200, "status": "running"}  # stop.returned, read still held
+    assert sent.cancel == {
+        "outcome": "pending",
+        "steps": [{"step_id": "get", "state": "running"}, {"step_id": second, "state": "stopped"}],
+    }
     barrier.release()
     app.settle()
-    return run_id, sent.wait()
+    record = app.scenario.record
+    (registered,) = record.entries("stop.registered", run=run_id)
+    (returned,) = record.entries("stop.returned", run=run_id)
+    (invoked,) = record.entries("target.invoked", run=run_id)
+    assert registered.seq < returned.seq < invoked.seq
+    assert app.run("rita", run_id)["cancel"] == {
+        "outcome": "cancelled",
+        "steps": [
+            {"step_id": "get", "state": "completed_read"},
+            {"step_id": second, "state": "stopped"},
+        ],
+    }
+    return run_id, sent
 
 
-def test_ta_c3_a_cancel_mid_pass_waits_while_both_steps_dispatch(
+def test_ta_c3_a_cancel_mid_pass_stops_step_2_before_it_starts(
     app: TemporalApp, points: Points
 ) -> None:
-    run_id, reply = cancel_mid_pass(app, points, plans.READ_THEN_WRITE)
+    run_id, sent = cancel_mid_pass(app, points, plans.READ_THEN_WRITE, "assess")
     record = app.scenario.record
-    assert [e.data["step"] for e in oracle.dispatched_while_stop_waited(record, run_id)] == [
-        "get",
-        "assess",
-    ]
-    assert record.entries("stop.committed", run=run_id) == []
+    assert [e.data["step"] for e in oracle.dispatched_while_stop_waited(record, run_id)] == ["get"]
     oracle.assert_no_dispatch_after_stop(record, run_id)
-    (returned,) = record.entries("stop.returned", run=run_id)
-    assert returned.seq > record.entries("target.invoked", run=run_id)[-1].seq
+    assert [
+        (e.data["admitted"], e.data["step"]) for e in record.entries("admitted", run=run_id)
+    ] == [
+        ("step", "get"),
+        ("attempt", "get"),
+    ]
     assert_pinned(
         observe_stop(
             app,
             "TA-C3",
             run_id,
-            "the cancel waits on the run lock; both steps dispatch; the cancel finds the run "
-            "finished",
-            refusal=f"cancel: {reply['http']} {reply['status']}",
+            "step 1 completes; step 2 doesn't start; the response reports both",
+            refusal=f"cancel: 200 {sent.cancel['outcome'] if sent.cancel else None}",
         )
     )
 
 
-def test_ta_c4_a_cancel_mid_pass_lands_at_the_approval_and_step_2_never_dispatches(
+def test_ta_c4_a_cancel_mid_pass_requests_no_approval_for_step_2(
     app: TemporalApp, points: Points, mail: Mail
 ) -> None:
-    run_id, reply = cancel_mid_pass(app, points, plans.READ_THEN_APPROVED)
-    assert reply == {"http": 200, "status": "cancelled"}
+    run_id, sent = cancel_mid_pass(app, points, plans.READ_THEN_APPROVED, "mail")
     record = app.scenario.record
     assert [e.data["step"] for e in oracle.dispatched_while_stop_waited(record, run_id)] == ["get"]
     (committed,) = record.entries("stop.committed", run=run_id)
     (arrived,) = record.entries("stop.arrived", run=run_id)
     assert arrived.seq < committed.seq
     oracle.assert_no_dispatch_after_stop(record, run_id)
+    assert app.stores.approvals.for_run(run_id) == []  # never requested, so nothing to close
     assert offered(app, "lee", run_id) == []
     assert mail.accepted() == []
     assert_pinned(
@@ -754,7 +903,8 @@ def test_ta_c4_a_cancel_mid_pass_lands_at_the_approval_and_step_2_never_dispatch
             app,
             "TA-C4",
             run_id,
-            "step 1 completes; the pass stops at the approval; the cancel closes it",
+            "step 1 completes; no approval is requested for step 2; the response reports both",
+            refusal=f"cancel: 200 {sent.cancel['outcome'] if sent.cancel else None}",
         )
     )
 
@@ -762,22 +912,8 @@ def test_ta_c4_a_cancel_mid_pass_lands_at_the_approval_and_step_2_never_dispatch
 # -- approval lifetime, retries and recovery (S5) -------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("scenario_id", "make_change"),
-    [
-        ("TA-T3", lambda c: c.remove_role("rita", "case_manager")),
-        ("TA-T4", lambda c: c.disable("lee")),
-    ],
-    ids=["TA-T3-requester-role-removed", "TA-T4-approver-disabled"],
-)
-def test_a_change_during_a_failed_attempt_and_the_retry_dispatches(
-    app: TemporalApp,
-    points: Points,
-    change: Authority,
-    mail: Mail,
-    scenario_id: str,
-    make_change: Any,
-) -> None:
+def change_during_failed_attempt(app: TemporalApp, points: Points, make_change: Any) -> str:
+    """Attempt 1 fails before dispatch (retryably); the change lands while it is running."""
     run_id, item = awaiting_legal(app)
     barrier = points.during_failed_attempt("mail", 1)
     assert app.decide("lee", item).status_code == 200
@@ -785,23 +921,58 @@ def test_a_change_during_a_failed_attempt_and_the_retry_dispatches(
     assert [(a.attempt, str(a.status)) for a in app.stores.executions.attempts(run_id, "mail")] == [
         (1, "started")
     ]
-    make_change(change)
-    barrier.release()  # attempt 1 fails before dispatch; the retry decides again
+    make_change()
+    barrier.release()  # attempt 1 fails before dispatch; the retry is checked again
+    app.settle()
+    attempts = app.stores.executions.attempts(run_id, "mail")
+    assert [(a.attempt, str(a.status), a.reached_target) for a in attempts] == [
+        (1, "failed", False)
+    ]
+    return run_id
+
+
+def test_ta_t3_a_requester_role_removed_during_a_failed_attempt_refuses_the_retry(
+    app: TemporalApp, points: Points, change: Authority, mail: Mail
+) -> None:
+    run_id = change_during_failed_attempt(
+        app, points, lambda: change.remove_role("rita", "case_manager")
+    )
+    assert mail.accepted() == []
+    refused_at_dispatch(app, run_id, "mail", "requester_lost")
+    assert_pinned(
+        observe(
+            app,
+            "TA-T3",
+            run_id,
+            "the retry is refused, requester_lost",
+            refusal="requester_lost",
+        )
+    )
+
+
+def test_ta_t4_an_approver_disabled_during_a_failed_attempt_asks_again(
+    app: TemporalApp, points: Points, change: Authority, mail: Mail
+) -> None:
+    run_id = change_during_failed_attempt(app, points, lambda: change.disable("lee"))
+    assert mail.accepted() == []
+    item = asked_again(app, run_id, "mail", "lou")
+    assert app.decide("lou", item).status_code == 200
     app.settle()
 
-    attempts = app.stores.executions.attempts(run_id, "mail")
-    assert [(a.attempt, str(a.status)) for a in attempts] == [(1, "failed"), (2, "succeeded")]
+    # The fresh send is the next generation's intent, under its own key; attempts are numbered
+    # across the step, so it is attempt 2. The earlier intent settled `not_dispatched`.
     (invoked,) = oracle.invoked(app.scenario.record, run=run_id, step="mail")
     assert invoked.data["attempt"] == 2
     assert len(mail.accepted()) == 1
     assert_pinned(
         observe(
             app,
-            scenario_id,
+            "TA-T4",
             run_id,
-            "the retry dispatches",
+            "the retry asks again (approver_lost); sent once after a fresh approval",
             changed_at="during attempt 1",
             invoked_at="6 (attempt 2)",
+            refusal="approver_lost",
         )
     )
 
@@ -958,4 +1129,16 @@ def test_ta_i2_an_approver_disabled_after_approval_and_the_grant_dispatches(
     assert release_held(it_app) == 1
     it_app.settle()
 
-    assert_pinned(observe(it_app, "TA-I2", run_id, "dispatches", changed_at="after 3, before 4"))
+    item = asked_again(it_app, run_id, "grant", "sec2")
+    assert it_app.decide("sec2", item).status_code == 200
+    it_app.settle()
+    assert_pinned(
+        observe(
+            it_app,
+            "TA-I2",
+            run_id,
+            "asked again (approver_lost); granted once after a fresh approval",
+            changed_at="after 3, before 4",
+            refusal="approver_lost",
+        )
+    )

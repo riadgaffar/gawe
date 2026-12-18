@@ -59,6 +59,9 @@ class EvaluationContext:
     acting_user_id: str
     user_roles: frozenset[str]
     variables: Mapping[str, Any] = field(default_factory=dict)
+    # M39 D4: the role of an approval voided because its approver lost authority. A fresh
+    # decision that would allow is sealed as needs_approval from it (`engine.reapproval_floor`).
+    reapproval_role: str | None = None
 
 
 # --- operators ---------------------------------------------------------------------------------

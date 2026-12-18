@@ -12,14 +12,18 @@ Postgres table enforces the same rules with a trigger (migration 0013).
 """
 
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import Field
 
 from gawe.core.canonical import canonical_json, sha256_hex
+from gawe.core.governed import DISPATCH_FENCED, Authorize, Fence, fence_holds
 from gawe.core.models import FrozenModel
+
+if TYPE_CHECKING:
+    from gawe.core.maintenance import InMemoryMaintenanceStore
 
 SettingsState = Literal["proposed", "active", "rejected", "superseded", "retired"]
 APP_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
@@ -106,12 +110,27 @@ class SettingsVersionStore(Protocol):
         ...
 
     def activate(
-        self, tenant_id: str, app: str, version: int, *, decided_by: str, now: datetime
+        self,
+        tenant_id: str,
+        app: str,
+        version: int,
+        *,
+        fence: Fence,
+        clock: Callable[[], datetime],
+        authorize: Authorize,
     ) -> SettingsVersion:
-        """Retire the proposal's base and make the proposal active, together. Raises
-        `SettingsConflictError("base_moved")` if the base is no longer active and
-        `("not_proposed")` if the version isn't a proposal. Activating the version that is
-        already active (a retried apply) returns it unchanged."""
+        """Retire the proposal's base and make the proposal active, together, in one
+        transaction (M39 D6): the tenant lock, then the intent's lock, then the time, then the
+        fence (`dispatch_fenced`), then `authorize`, which reads the proposer and the approver
+        of the latest request (`proposer_lost`, `approver_lost`, `authority_unreadable`,
+        `not_approved`) and names the approver. Raises `SettingsConflictError` with that code,
+        `base_moved` if the base is no longer active or `not_proposed` if the version isn't a
+        proposal, and nothing changes. Activating the version already active (a retried
+        apply, under a fence that still holds) returns it unchanged."""
+        ...
+
+    def read_locked(self, tenant_id: str, app: str, version: int) -> SettingsVersion | None:
+        """A version read under the tenant lock: any activation that held it has finished."""
         ...
 
     def settle(
@@ -129,9 +148,11 @@ class SettingsVersionStore(Protocol):
 
 
 class InMemorySettingsVersionStore:
-    def __init__(self) -> None:
+    def __init__(self, jobs: "InMemoryMaintenanceStore | None" = None) -> None:
         self._versions: dict[tuple[str, str], list[SettingsVersion]] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # every tenant's lock: one database
+        # The write intents an activation is fenced against (M39 D6); set by the engine.
+        self.jobs = jobs
 
     def _list(self, tenant_id: str, app: str) -> list[SettingsVersion]:
         return self._versions.setdefault((tenant_id, app), [])
@@ -229,14 +250,28 @@ class InMemorySettingsVersionStore:
             return self._put(old.model_copy(update={"run_id": run_id}))
 
     def activate(
-        self, tenant_id: str, app: str, version: int, *, decided_by: str, now: datetime
+        self,
+        tenant_id: str,
+        app: str,
+        version: int,
+        *,
+        fence: Fence,
+        clock: Callable[[], datetime],
+        authorize: Authorize,
     ) -> SettingsVersion:
-        with self._lock:
+        if self.jobs is None:
+            raise SettingsConflictError(DISPATCH_FENCED, "no write intents to fence against")
+        with self._lock, self.jobs.holding(fence.job_id) as job:
+            if not fence_holds(job, fence, clock()):
+                raise SettingsConflictError(DISPATCH_FENCED, "the apply's intent moved on")
             new = self._find(tenant_id, app, version)
             if new.state == "active":
                 return new
             if new.state != "proposed":
                 raise SettingsConflictError("not_proposed", f"version {version} is {new.state}")
+            refused, approver = authorize()
+            if refused is not None:
+                raise SettingsConflictError(refused, "refused when applied")
             assert new.base_version is not None
             base = self._find(tenant_id, app, new.base_version)
             if base.state != "active":
@@ -246,9 +281,13 @@ class InMemorySettingsVersionStore:
             self._put(base.model_copy(update={"state": "retired"}))
             return self._put(
                 new.model_copy(
-                    update={"state": "active", "decided_by": decided_by, "decided_at": now}
+                    update={"state": "active", "decided_by": approver, "decided_at": clock()}
                 )
             )
+
+    def read_locked(self, tenant_id: str, app: str, version: int) -> SettingsVersion | None:
+        with self._lock:  # an activation that held it has finished
+            return self.get(tenant_id, app, version)
 
     def settle(
         self,

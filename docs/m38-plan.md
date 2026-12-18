@@ -1,6 +1,6 @@
 # M38 build plan
 
-Status: **Approved by the owner on 2026-12-12; S1–S6 built; the decision record waits on the owner.** It implements D1–D8 in
+Status: **Approved by the owner on 2026-12-12; S1–S6 built; the decision record decided by the owner on 2026-12-13.** It implements D1–D8 in
 [m38-design.md](m38-design.md), revision 5, approved by the owner on 2026-12-12. M38 measures only: it changes nothing under `src/`, `migrations/`, `ui/` or `bench/`.
 No paid model calls; plans come from the scripted `FakeProvider`.
 
@@ -343,3 +343,7 @@ M39 is designed. The public port waits for the owner.
   T74 point at TA-A6 and the record; no new threat rows. The roadmap has the M38 row and M39 as
   waiting on the record. `make test-schema` needs Docker's CLI on the PATH; it was run with it
   added (330 checks). Dev DB at Alembic `0018` after S6, as before S1.
+- Merged into `main` by fast-forward on 2026-12-13. The owner decided the record the same day:
+  the original authorization as a ceiling. Revised after the owner's review: a voided approval
+  is never used again, people changes keep M33's refusal, a stop starts nothing new; 15 rows
+  change in M39, and M38's observations are frozen rather than re-pinned.

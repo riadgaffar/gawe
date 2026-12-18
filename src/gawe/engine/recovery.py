@@ -4,13 +4,16 @@
 set plus idempotency keys), so driving a run again is safe whatever state the crash left it in.
 A run waiting for approval is included: if a person approved just before the restart, nothing
 else would move it on. For one still waiting, `advance` simply finds it still waiting.
+
+M39 D7: a terminal run without `finalized_at` (a crash, or a required completion hook that
+failed, between its end and the mark) is driven again too, which finishes it.
 """
 
 import logging
 from collections.abc import Callable
 
 from gawe.core.runs import RunStore
-from gawe.core.statemachine import RunStatus
+from gawe.core.statemachine import RUN_TERMINAL, RunStatus
 
 log = logging.getLogger("gawe.recovery")
 
@@ -28,12 +31,14 @@ DEFAULT_LIMIT = 200
 def resume_interrupted(
     runs: RunStore, submit: Callable[[str], None], *, limit: int = DEFAULT_LIMIT
 ) -> list[str]:
-    """Hand each unfinished run (oldest first, at most `limit`) to `submit`.
+    """Hand each unfinished run (oldest first, at most `limit` active and `limit` terminal
+    without `finalized_at`) to `submit`.
 
     One run failing to submit does not stop the others. Returns the ids that were submitted.
     """
     submitted: list[str] = []
-    for run in runs.list_by_status(ACTIVE_STATUSES, limit=limit):
+    unfinished = [r for r in runs.unfinished(limit=limit) if r.status in RUN_TERMINAL]
+    for run in [*runs.list_by_status(ACTIVE_STATUSES, limit=limit), *unfinished]:
         try:
             submit(run.run_id)
         except Exception:

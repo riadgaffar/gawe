@@ -2,17 +2,21 @@
 activation checks its base, and every state change outside the design's list is refused."""
 
 import uuid
+from collections.abc import Callable
 from datetime import timedelta
 
 import pytest
 
+from gawe.core.maintenance import InMemoryMaintenanceStore, MaintenanceStore
 from gawe.core.settings_versions import (
     InMemorySettingsVersionStore,
     SettingsConflictError,
+    SettingsVersion,
     SettingsVersionStore,
     settings_hash,
 )
 from tests.contract.conftest import ALICE, BOB, TENANT, Backend
+from tests.fixtures.fenced import approved_by, fenced_intent
 from tests.flow import T0
 
 APP = "contract_review"
@@ -23,10 +27,39 @@ LATER = T0 + timedelta(hours=1)
 @pytest.fixture
 def store(backend: Backend) -> SettingsVersionStore:
     if backend.name == "memory":
-        return InMemorySettingsVersionStore()
+        return InMemorySettingsVersionStore(jobs=InMemoryMaintenanceStore())
     from gawe.db.settings_store import PostgresSettingsVersionStore
 
     return PostgresSettingsVersionStore(backend.steps._bind)  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def activate(store: SettingsVersionStore, backend: Backend) -> Callable[[int], SettingsVersion]:
+    """Activates a version as its run's apply does: under a fenced write intent (M39 D6), with
+    both people holding and BOB as the approver."""
+    jobs: MaintenanceStore
+    if isinstance(store, InMemorySettingsVersionStore):
+        assert store.jobs is not None
+        jobs = store.jobs
+    else:
+        from gawe.db.maintenance_store import PostgresMaintenanceStore
+
+        jobs = PostgresMaintenanceStore(backend.conn)
+
+    def go(version: int) -> SettingsVersion:
+        fence = fenced_intent(
+            jobs, tenant_id=TENANT, run_id=backend.run_id, now=LATER, step_id=f"apply-{version}"
+        )
+        return store.activate(
+            TENANT,
+            APP,
+            version,
+            fence=fence,
+            clock=lambda: LATER,
+            authorize=lambda: approved_by(BOB),
+        )
+
+    return go
 
 
 def propose(store: SettingsVersionStore, threshold: int, base: int = 1) -> int:
@@ -64,10 +97,12 @@ def test_proposals_are_numbered_and_name_their_base(store: SettingsVersionStore)
     assert missing.value.code == "not_found"
 
 
-def test_activation_retires_the_base_in_the_same_step(store: SettingsVersionStore) -> None:
+def test_activation_retires_the_base_in_the_same_step(
+    store: SettingsVersionStore, activate: Callable[[int], SettingsVersion]
+) -> None:
     store.seed(TENANT, APP, V1, now=T0)
     propose(store, 250000)
-    active = store.activate(TENANT, APP, 2, decided_by=BOB, now=LATER)
+    active = activate(2)
     assert (active.state, active.decided_by, active.settings) == (
         "active",
         BOB,
@@ -76,18 +111,19 @@ def test_activation_retires_the_base_in_the_same_step(store: SettingsVersionStor
     old = store.get(TENANT, APP, 1)
     assert old is not None and old.state == "retired"
     assert store.active(TENANT, APP) == active
-    assert store.activate(TENANT, APP, 2, decided_by=BOB, now=LATER) == active  # a retried apply
+    assert activate(2) == active  # a retried apply
 
 
 def test_a_second_proposal_on_the_same_base_is_refused_then_superseded(
     store: SettingsVersionStore,
+    activate: Callable[[int], SettingsVersion],
 ) -> None:
     store.seed(TENANT, APP, V1, now=T0)
     propose(store, 250000)
     propose(store, 300000)
-    store.activate(TENANT, APP, 2, decided_by=BOB, now=LATER)
+    activate(2)
     with pytest.raises(SettingsConflictError) as moved:
-        store.activate(TENANT, APP, 3, decided_by=BOB, now=LATER)
+        activate(3)
     assert moved.value.code == "base_moved"
     settled = store.settle(TENANT, APP, 3, "superseded", decided_by=None, now=LATER)
     assert settled.state == "superseded"
@@ -95,14 +131,16 @@ def test_a_second_proposal_on_the_same_base_is_refused_then_superseded(
     assert active is not None and active.version == 2
 
 
-def test_a_rejected_proposal_stays_rejected(store: SettingsVersionStore) -> None:
+def test_a_rejected_proposal_stays_rejected(
+    store: SettingsVersionStore, activate: Callable[[int], SettingsVersion]
+) -> None:
     store.seed(TENANT, APP, V1, now=T0)
     propose(store, 250000)
     rejected = store.settle(TENANT, APP, 2, "rejected", decided_by=BOB, now=LATER)
     assert (rejected.state, rejected.decided_by) == ("rejected", BOB)
     assert store.settle(TENANT, APP, 2, "rejected", decided_by=BOB, now=LATER) == rejected
     with pytest.raises(SettingsConflictError) as refused:
-        store.activate(TENANT, APP, 2, decided_by=BOB, now=LATER)
+        activate(2)
     assert refused.value.code == "not_proposed"
     with pytest.raises(SettingsConflictError):
         store.settle(TENANT, APP, 2, "superseded", decided_by=None, now=LATER)

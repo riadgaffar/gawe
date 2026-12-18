@@ -12,7 +12,6 @@ from tests.engine_flow import (
 from tests.flow import ALICE, Crash
 
 from gawe.core.statemachine import RunStatus, StepStatus
-from gawe.engine.orchestrator import RunBusyError
 from gawe.llm.provider import LLMOutputError, LLMUnavailableError
 
 
@@ -200,8 +199,8 @@ def test_cancel_stops_a_paused_run() -> None:
     f = EngineFlow([EMAIL_PLAN])
     f.start()
     f.orch.advance("run1")
-    run = f.orch.cancel("run1", by="alice")
-    assert run.status is RunStatus.CANCELLED
+    run, outcome = f.orch.cancel("run1", by="alice")
+    assert (run.status, outcome) == (RunStatus.CANCELLED, "cancelled")
     assert f.step_status("email") == "failed"
     assert f.orch.advance("run1").status is RunStatus.CANCELLED
     assert "run.cancelled" in f.audit_types()
@@ -220,14 +219,20 @@ def test_cancel_closes_the_open_approval_so_it_cannot_be_approved_later() -> Non
     assert len(f.connector.effects) == 1  # only the internal step ran, never the email
 
 
-def test_cancel_refuses_while_a_step_is_executing() -> None:
+def test_cancel_while_a_step_is_executing_within_its_lease_is_registered_and_pending() -> None:
+    # M39 D7, the live half: recorded activity within the lease means the worker may be alive,
+    # so the cancel is registered and reported pending, never refused. The abandoned half (past
+    # the lease, taken over and finished) is in test_m39_finish.py (TA-V19).
     f = EngineFlow([INTERNAL_PLAN])
     f.connector.script = [None, Crash()]
     f.start()
     with pytest.raises(Crash):
         f.orch.advance("run1")
-    with pytest.raises(RunBusyError):
-        f.orch.cancel("run1", by="alice")
+    run, outcome = f.orch.cancel("run1", by="alice")
+    assert outcome == "pending"
+    assert run.status is RunStatus.RUNNING and run.cancel_requested_by == "alice"
+    assert f.step_status("assess") == "executing"
+    assert "run.cancel_requested" in f.audit_types()
 
 
 def test_concurrent_advance_returns_current_record_instead_of_double_driving() -> None:

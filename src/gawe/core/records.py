@@ -23,7 +23,15 @@ UNCHECKED_ACTION_HASH = ""
 SHA256_PATTERN = r"^[0-9a-f]{64}$"
 _HASH_OPTIONAL = frozenset({StepStatus.PENDING, StepStatus.READY, StepStatus.FAILED})
 _UPDATABLE = frozenset(
-    {"action_hash", "error", "resolved_args", "preparation", "policy_decision", "handoff"}
+    {
+        "action_hash",
+        "error",
+        "resolved_args",
+        "preparation",
+        "policy_decision",
+        "handoff",
+        "authorization_generation",
+    }
 )
 HANDOFF_REFERENCE_PATTERN = r"^[A-Za-z0-9._:-]{1,120}$"
 
@@ -63,6 +71,9 @@ class StepRecord(FrozenModel):
     preparation: dict[str, Any] = Field(default_factory=dict)
     policy_decision: PolicyDecision | None = None
     handoff: Handoff | None = None
+    # M39 D5: incremented each time the step is authorized again after invalidation. Part of
+    # every write's operation identity above 0; never decreases.
+    authorization_generation: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def _hash_required_past_policy(self) -> "StepRecord":
@@ -84,12 +95,29 @@ class ExecutionRecord(FrozenModel):
     output_hash: str | None = Field(default=None, pattern=SHA256_PATTERN)
     started_at: datetime
     finished_at: datetime | None = None
+    # M39 D2, written when the attempt closes. `reached_target` is False only where GAWE proved
+    # the target was never reached; None means it may have been (every attempt before M39).
+    # `retryable` is True only for a transient failure within the retry budget.
+    reached_target: bool | None = None
+    retryable: bool | None = None
 
     @model_validator(mode="after")
     def _finished_iff_not_started(self) -> "ExecutionRecord":
         if (self.status == "started") != (self.finished_at is None):
             raise ValueError("finished_at is set exactly when the attempt is no longer 'started'")
+        if self.status == "started" and (
+            self.reached_target is not None or self.retryable is not None
+        ):
+            raise ValueError("an attempt's outcome is recorded when it closes")
+        if self.retryable and self.status != "failed":
+            raise ValueError("only a failed attempt can be retryable")
         return self
+
+
+def check_generation(current: StepRecord, changed: StepRecord) -> None:
+    """A step's authorization generation only increases (M39 D5); both stores enforce it."""
+    if changed.authorization_generation < current.authorization_generation:
+        raise ValueError("a step's authorization generation only increases")
 
 
 class StepStore(Protocol):
@@ -135,8 +163,11 @@ class ExecutionStore(Protocol):
         now: datetime,
         error: str | None = None,
         output_hash: str | None = None,
+        reached_target: bool | None = None,
+        retryable: bool | None = None,
     ) -> ExecutionRecord:
-        """Close a started attempt; AttemptConflictError if it is not currently started."""
+        """Close a started attempt; AttemptConflictError if it is not currently started.
+        `reached_target` and `retryable` are M39's proof of non-dispatch (D2)."""
         ...
 
     def save_output(self, run_id: str, step_id: str, output: Mapping[str, Any]) -> None:
@@ -206,6 +237,7 @@ class InMemoryStepStore:
                     f"step {step_id} is {current.status.value}, expected {expected.value}"
                 )
             changed = StepRecord(**{**current.model_dump(), **updates, "status": to})
+            check_generation(current, changed)
             self._steps[(run_id, step_id)] = changed
             return changed
 
@@ -248,6 +280,8 @@ class InMemoryExecutionStore:
         now: datetime,
         error: str | None = None,
         output_hash: str | None = None,
+        reached_target: bool | None = None,
+        retryable: bool | None = None,
     ) -> ExecutionRecord:
         with self._lock:
             history = self._attempts.get((run_id, step_id), [])
@@ -263,6 +297,8 @@ class InMemoryExecutionStore:
                     "error": error,
                     "output_hash": output_hash,
                     "finished_at": now,
+                    "reached_target": reached_target,
+                    "retryable": retryable,
                 }
             )
             history[attempt - 1] = closed

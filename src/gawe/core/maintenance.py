@@ -5,6 +5,8 @@ can replay continuation after any crash without performing the external write ag
 """
 
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, NamedTuple, Protocol
 
@@ -19,6 +21,8 @@ class JobConflictError(Exception):
 
 # Kinds that belong to a tenant rather than a run: their run fields are all null.
 TENANT_KINDS = frozenset({"daily_review", "people_changes"})
+# M39 D7: jobs that name a run and nothing else of it (no plan, step or action).
+RUN_KINDS = frozenset({"run_finish"})
 
 
 class MaintenanceJob(FrozenModel):
@@ -49,6 +53,9 @@ class MaintenanceJob(FrozenModel):
         if self.kind in TENANT_KINDS:
             if any(f is not None for f in run_fields):
                 raise ValueError(f"a {self.kind} job belongs to a tenant, not a run")
+        elif self.kind in RUN_KINDS:
+            if self.run_id is None or any(f is not None for f in run_fields[1:]):
+                raise ValueError(f"a {self.kind} job names its run and nothing else of it")
         elif any(f is None for f in run_fields):
             raise ValueError(f"a {self.kind} job needs its run, plan version, step and action")
         if self.deadline < self.created_at:
@@ -111,6 +118,14 @@ def validate_job_change(current: MaintenanceJob, changed: MaintenanceJob) -> Non
             "code": proof["code"],
         }:
             raise JobConflictError("a refusal cannot become another outcome")
+    # M39 D6: a governed change read still proposed under the tenant lock proves it wasn't
+    # applied. Like refusal proof, it can't change, and the result can only say so.
+    not_applied = current.evidence.get("not_applied")
+    if not_applied is not None:
+        if changed.evidence.get("not_applied") != not_applied:
+            raise JobConflictError("not-applied proof cannot change")
+        if changed.result is not None and changed.result.get("outcome") != "not_dispatched":
+            raise JobConflictError("a change proven not applied was not dispatched")
     if current.result is not None and changed.result != current.result:
         raise JobConflictError("terminal job result cannot change")
     if current.result is not None and (
@@ -173,6 +188,14 @@ class InMemoryMaintenanceStore:
         with self._lock:
             job = self._jobs.get(job_id)
             return job.model_copy(deep=True) if job and job.tenant_id == tenant_id else None
+
+    @contextmanager
+    def holding(self, job_id: str) -> Iterator[MaintenanceJob | None]:
+        """The intent's row lock, for a governed apply (M39 D6): no change to any job commits
+        while the caller holds it."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            yield job.model_copy(deep=True) if job else None
 
     def for_run(self, tenant_id: str, run_id: str) -> list[MaintenanceJob]:
         with self._lock:

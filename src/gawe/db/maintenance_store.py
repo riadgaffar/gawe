@@ -3,7 +3,7 @@
 import json
 from datetime import datetime
 
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 
 from gawe.core.maintenance import (
     IMMUTABLE,
@@ -135,3 +135,12 @@ class PostgresMaintenanceStore:
             "continued": job.continued,
             "record": json.dumps(job.model_dump(mode="json")),
         }
+
+
+def lock_job(conn: Connection, job_id: str) -> MaintenanceJob | None:
+    """The intent's row lock, for a governed apply (M39 D6), held until the caller's
+    transaction ends: a takeover or any other change to the intent waits for it."""
+    raw = conn.execute(
+        text("SELECT record FROM maintenance_jobs WHERE job_id = :id FOR UPDATE"), {"id": job_id}
+    ).scalar_one_or_none()
+    return MaintenanceJob.model_validate(raw) if raw is not None else None

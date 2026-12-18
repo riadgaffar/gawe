@@ -812,6 +812,62 @@ def test_cli_refuses_ephemeral_memory_and_requires_once(
     assert exit_info.value.code == 2
 
 
+def standalone(
+    e: Env,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    people: tuple[Any, ...] = (ALICE,),
+) -> None:
+    """The standalone `sweep --once` over this Env's stores, in token mode with a token file
+    naming `people`."""
+    tokens = tmp_path / "tokens.json"
+    entries = [
+        {"sha256": f"{n:064x}", "tenant_id": p.tenant_id, "user_id": p.user_id,
+         "roles": sorted(p.roles)}
+        for n, p in enumerate(people, start=1)
+    ]  # fmt: skip
+    tokens.write_text(json.dumps({"tokens": entries}), encoding="utf-8")
+    monkeypatch.setattr(cli, "_durable_stores", lambda: e.stores)
+    monkeypatch.setattr(cli, "_load_bundle", lambda spec: e.bundle)
+    monkeypatch.setenv("GAWE_APP", "tests:bundle")
+    monkeypatch.setenv("GAWE_POLICY_SIGNING_KEY", KEY.hex())
+    monkeypatch.setenv("GAWE_AUTH", "tokens")
+    monkeypatch.setenv("GAWE_API_TOKENS_FILE", str(tokens))
+    monkeypatch.delenv("GAWE_ANCHOR_SINKS", raising=False)
+
+
+def test_cli_sweep_checks_authority_from_the_token_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review of S4: a crashed write intent, recovered by the standalone sweep in token mode
+    after the requester left the token file, is refused `requester_lost` and never sent."""
+    e = Env(tmp_path)
+
+    def crash(*args: Any, **kwargs: Any) -> Any:
+        raise Crash()  # the API worker dies after the intent, before the attempt
+
+    monkeypatch.setattr(e.orch._executor, "_admit_attempt", crash)
+    with pytest.raises(Crash):
+        e.advance()
+    monkeypatch.undo()
+    e.clock.advance(seconds=31)
+    standalone(e, monkeypatch, tmp_path, people=())
+    cli.sweep_once(clock=e.clock)
+    capsys.readouterr()
+    assert e.stores.steps.get(e.run_id, "write").error == "requester_lost"
+    assert e.calls == [] and e.target.records() == []
+
+
+def test_cli_sweep_refuses_to_start_without_an_authority_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    e = Env(tmp_path)
+    standalone(e, monkeypatch, tmp_path)
+    monkeypatch.setenv("GAWE_AUTH", "oidc")  # the memory stores carry no people reader
+    assert cli.sweep_once(clock=e.clock) == 2
+    assert "provides no authority reader" in capsys.readouterr().err
+
+
 def test_cli_sweep_resolves_durable_work_without_a_model_or_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -826,14 +882,10 @@ def test_cli_sweep_resolves_durable_work_without_a_model_or_planning(
     monkeypatch.setattr("gawe.llm.anthropic_provider.AnthropicProvider.__init__", forbidden)
     monkeypatch.setattr("gawe.llm.planner.Planner.__init__", forbidden)
     monkeypatch.setattr("gawe.llm.reader.Reader.__init__", forbidden)
-    monkeypatch.setattr(cli, "_durable_stores", lambda: e.stores)
-    monkeypatch.setattr(cli, "_load_bundle", lambda spec: e.bundle)
-    monkeypatch.setenv("GAWE_APP", "tests:bundle")
-    monkeypatch.setenv("GAWE_POLICY_SIGNING_KEY", KEY.hex())
-    monkeypatch.delenv("GAWE_ANCHOR_SINKS", raising=False)
+    standalone(e, monkeypatch, tmp_path)
     assert cli.sweep_once(clock=e.clock) == 0
     beats = {b["kind"]: b for b in map(json.loads, capsys.readouterr().out.splitlines())}
-    assert set(beats) == {"write_readback", "daily_review", "undo_request"}
+    assert set(beats) == {"write_readback", "daily_review", "undo_request", "run_finish"}
     assert beats["write_readback"]["outcomes"]["done"] == 1
     assert status(e) == (RunStatus.COMPLETED, StepStatus.SUCCEEDED)
     assert e.stores.steps.get(e.run_id, "next").status is StepStatus.SUCCEEDED

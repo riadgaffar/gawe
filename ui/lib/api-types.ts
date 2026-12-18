@@ -7,6 +7,7 @@ export type VerificationView = {
   plan_version: number;
   operation_key: string;
   action_hash: string;
+  generation?: number;
   deadline: string;
   due_at: string;
   outcome: string | null;
@@ -40,6 +41,33 @@ export type StepView = {
   checked_not_enforced?: string[];
   // M34: the decision that counts now on this step's approval.
   decision?: DecisionView | null;
+  // M39: approvals voided on this step, oldest first, and whether it is asking again.
+  voided_approvals?: VoidedApprovalView[];
+  asking_again?: boolean;
+};
+
+// M39: an approval that no longer authorizes its step, and why.
+export type VoidedApprovalView = {
+  decided_by: string;
+  decided_at: string;
+  voided_at: string;
+  reason: "approver_lost" | "ambiguous_order";
+};
+
+// M39: a cancel's outcome and each step's state.
+export type CancelStepState =
+  | "confirmed"
+  | "disputed"
+  | "uncertain"
+  | "running"
+  | "completed_read"
+  | "failed_read"
+  | "not_sent"
+  | "stopped";
+
+export type CancelView = {
+  outcome: "cancelled" | "pending" | "already_finished";
+  steps: { step_id: string; state: CancelStepState }[];
 };
 
 // M34: who decided a step's approval, when and why. A person's reason is `comment`; a closure by
@@ -90,6 +118,8 @@ export type RunView = {
   created_at: string;
   completed_at: string | null;
   steps: StepView[];
+  // M39: set once a cancel is registered.
+  cancel?: CancelView | null;
 };
 
 export type ApprovalView = {

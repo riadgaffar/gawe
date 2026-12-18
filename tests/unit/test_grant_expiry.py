@@ -258,7 +258,7 @@ def test_alarm_needs_overdue_work_in_two_successful_heartbeats() -> None:
 def test_readback_heartbeats_carry_no_overdue_count(tmp_path: Path) -> None:
     d = Desk(tmp_path)
     beats = {b.kind: b for b in d.runner.tick()}
-    assert set(beats) == {"write_readback", KIND, "daily_review"}
+    assert set(beats) == {"write_readback", KIND, "daily_review", "run_finish"}
     assert beats["write_readback"].overdue_active is None
     fields = beats[KIND].fields()
     assert fields["overdue_active"] == 0 and fields["outcomes"]["revoked"] == 0

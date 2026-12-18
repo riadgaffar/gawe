@@ -184,18 +184,21 @@ class Undoable:
     snapshots: Callable[[Mapping[str, Any]], tuple[RecordSnapshot, ...]] = lambda args: ()
 
 
-def undo_identity(tenant_id: str, run_id: str, step_id: str, action_hash: str) -> str:
-    return sha256_hex(
-        canonical_json(
-            {
-                "domain": "gawe.undo_record.v1",
-                "tenant_id": tenant_id,
-                "run_id": run_id,
-                "step_id": step_id,
-                "action_hash": action_hash,
-            }
-        )
-    )
+def undo_identity(
+    tenant_id: str, run_id: str, step_id: str, action_hash: str, generation: int = 0
+) -> str:
+    """An undo record's id. Above generation 0 it includes the generation (M39 D5), so a
+    refused generation's record never stands in for the one that was sent."""
+    body: dict[str, Any] = {
+        "domain": "gawe.undo_record.v1",
+        "tenant_id": tenant_id,
+        "run_id": run_id,
+        "step_id": step_id,
+        "action_hash": action_hash,
+    }
+    if generation:
+        body["generation"] = generation
+    return sha256_hex(canonical_json(body))
 
 
 def settled(record: UndoRecord, outcome: str, facts: Mapping[str, Any]) -> UndoRecord | None:
@@ -226,8 +229,13 @@ def legacy_restore_version(tool: str) -> str:
     return "1.0.0"
 
 
-def reversal_key(operation_key: str) -> str:
-    return sha256_hex(canonical_json({"domain": "gawe.undo.v1", "operation_key": operation_key}))
+def reversal_key(operation_key: str, generation: int = 0) -> str:
+    """The key a restore is sent under, and its undo request's id at generation 0. A restore
+    step authorized again after invalidation sends under its generation's key (M39 D5)."""
+    body: dict[str, Any] = {"domain": "gawe.undo.v1", "operation_key": operation_key}
+    if generation:
+        body["generation"] = generation
+    return sha256_hex(canonical_json(body))
 
 
 def reversal_run_id(record: UndoRecord) -> str:

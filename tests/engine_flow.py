@@ -4,7 +4,9 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from gawe.core.approvals import Principal
-from gawe.core.runs import InMemoryRunStore, RunRecord
+from gawe.core.cancel import refusal
+from gawe.core.runs import InMemoryRunStore, RunNotFoundError, RunRecord
+from gawe.core.statemachine import RUN_TERMINAL
 from gawe.core.telemetry import InMemoryTelemetry
 from gawe.engine.orchestrator import Orchestrator
 from gawe.llm.fake import FakeProvider
@@ -37,6 +39,9 @@ class EngineFlow(Flow):
     ) -> None:
         super().__init__(**kw)
         self.runs = InMemoryRunStore()
+        # M39 D5 and D7: attempts read a cancel or a run-ending failure from these runs.
+        self.executor.refused = refusal(self.runs, self.steps)
+        self.approval_store.run_open = self._run_open
         self.telemetry = InMemoryTelemetry()
         self.planner_llm = FakeProvider(plan_script)
         self.reader_llm = FakeProvider(read_script or [])
@@ -55,7 +60,15 @@ class EngineFlow(Flow):
             variables=lambda run: TENANT_VARS,
             on_finished=on_finished,
             clock=self.clock,
+            gate=self.gate,
         )
+
+    def _run_open(self, run_id: str) -> bool:
+        try:
+            run = self.runs.get(run_id)
+        except RunNotFoundError:
+            return False
+        return run.status not in RUN_TERMINAL and run.cancel_requested_at is None
 
     def start(self, document: str | None = None, run_id: str = "run1") -> RunRecord:
         return self.orch.start_run(

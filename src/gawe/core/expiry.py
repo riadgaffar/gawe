@@ -59,7 +59,9 @@ def expiry_job(step: StepRecord, run: RunRecord, now: datetime) -> MaintenanceJo
     """The expiry job for a grant about to be dispatched. Its id is deterministic, so adding it
     again (a retry, a second worker) is a no-op."""
     assert step.action_hash is not None
-    grant_key = operation_identity(step.action_hash, run.plan_version)
+    grant_key = operation_identity(
+        step.action_hash, run.plan_version, step.authorization_generation
+    )
     expires_at = datetime.fromisoformat(str(step.resolved_args["expires_at"]))
     due = max(expires_at, now)
     return MaintenanceJob(

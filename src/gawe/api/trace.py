@@ -11,12 +11,19 @@ prepared again under a new hash and needs a fresh approval. Records bound to suc
 are shown and marked superseded, never a gap; the change leaves its own record (an attempt or a
 read-back job ending `recipient_changed`), and that record is what makes a hash superseded.
 
+An action whose authorization was invalidated (M39 D4) is sent again under its next generation,
+with its own key and read-back job (D5). Every generation's keys are joined: an attempt names
+the generation of its key, and an earlier generation's read-back job is shown superseded, never
+a gap. A voided approval keeps its place, with when and why it was voided, and never counts as
+the approval a send relied on.
+
 Like the audit trail, the trace carries hashes, ids, codes and times only.
 """
 
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Any
 
 from gawe.api.schemas import (
@@ -71,12 +78,24 @@ def trace(records: StepRecords, signer: PolicySigner | None) -> StepTraceView:
     audited = Counter((e.type, e.payload_hash) for e in records.events)
     plan_versions = {run.plan_version} | {run_target(j).plan_version for j in records.readback_jobs}
 
+    # Every generation's keys (M39 D5): an earlier generation's intent is the same step's
+    # history, superseded by invalidation, not an identity mismatch.
+    generation = step.authorization_generation
+    generations = range(generation + 1)
+
+    def keyed(h: str) -> dict[str, int | None]:
+        """Each key derived from `h`, with its generation (None for the legacy key)."""
+        out: dict[str, int | None] = {idempotency_key(h): None}
+        out.update({operation_identity(h, v, g): g for v in plan_versions for g in generations})
+        return out
+
     def keys(h: str) -> set[str]:
-        return {idempotency_key(h)} | {operation_identity(h, v) for v in plan_versions}
+        return set(keyed(h))
 
     superseded = _superseded(records, current, keys)
     known = ({current} if current else set()) | set(superseded)
     key_hash = {k: h for h in known for k in keys(h)}
+    key_generation = {k: g for h in known for k, g in keyed(h).items()}
     gaps: list[str] = []
 
     # The decision.
@@ -118,6 +137,7 @@ def trace(records: StepRecords, signer: PolicySigner | None) -> StepTraceView:
             status=a.status,
             operation_key=a.idempotency_key,
             action_hash=key_hash.get(a.idempotency_key),
+            generation=key_generation.get(a.idempotency_key),
             error=a.error,
             output_hash=a.output_hash,
             started_at=a.started_at,
@@ -131,7 +151,9 @@ def trace(records: StepRecords, signer: PolicySigner | None) -> StepTraceView:
     if dispatched:
         if decision is not None and decision.outcome == "deny":
             gaps.append("dispatched_after_denial")
-        approved = any(a.current and a.decision == "approved" for a in approval_views)
+        approved = any(
+            a.current and a.decision == "approved" and a.voided_at is None for a in approval_views
+        )
         if needs_approval and not approved:
             gaps.append("dispatched_without_approval")
         if step.handoff is not None:
@@ -146,25 +168,27 @@ def trace(records: StepRecords, signer: PolicySigner | None) -> StepTraceView:
     if step.status in _HANDED_OFF and step.handoff is None:
         gaps.append("handoff_missing")
 
-    # The read-back (M16a).
-    readback_views = tuple(
-        TraceReadbackView(
+    # The read-back (M16a), one job per generation sent (M39 D5): an earlier generation's job
+    # is superseded by asking again, not a mismatch.
+    def readback_view(j: MaintenanceJob) -> TraceReadbackView:
+        target, sent_under = run_target(j), int(j.payload.get("generation", 0))
+        this_plan = target.action_hash == current and target.plan_version == run.plan_version
+        return TraceReadbackView(
             job_id=j.job_id,
             operation_key=j.operation_key,
-            plan_version=run_target(j).plan_version,
-            action_hash=run_target(j).action_hash,
-            current=(
-                run_target(j).action_hash == current
-                and run_target(j).plan_version == run.plan_version
-            ),
+            plan_version=target.plan_version,
+            action_hash=target.action_hash,
+            generation=sent_under,
+            current=this_plan and sent_under == generation,
+            superseded=this_plan and sent_under < generation,
             outcome=j.result.get("outcome") if j.result else None,
             code=j.result.get("code") if j.result else j.evidence.get("code"),
         )
-        for j in records.readback_jobs
-    )
+
+    readback_views = tuple(readback_view(j) for j in records.readback_jobs)
     if any(r.action_hash not in known for r in readback_views):
         gaps.append("readback_hash_mismatch")
-    if any(r.action_hash == current and not r.current for r in readback_views):
+    if any(r.action_hash == current and not (r.current or r.superseded) for r in readback_views):
         gaps.append("readback_plan_mismatch")
     for r in readback_views:
         if r.action_hash in known and r.operation_key not in keys(r.action_hash):
@@ -184,6 +208,7 @@ def trace(records: StepRecords, signer: PolicySigner | None) -> StepTraceView:
         args_hash=payload_hash(step.resolved_args) if current is not None else None,
         action_hash=current,
         superseded_hashes=tuple(sorted(superseded)),
+        generation=generation,
         decision=decision_view,
         approvals=approval_views,
         attempts=attempt_views,
@@ -245,7 +270,8 @@ def _approval_view(
         "step_id": record.step_id,
         "action_hash": record.action_hash,
         "approver_role": record.approver_role,
-        "expires_at": record.expires_at.isoformat(),
+        # In UTC, as recorded: a store may return the instant in its session's timezone.
+        "expires_at": record.expires_at.astimezone(UTC).isoformat(),
     }
     ok = audited[("approval.requested", payload_hash(requested))] > 0
     if record.decision is not None and record.decided_by != SYSTEM_ACTOR:
@@ -268,6 +294,14 @@ def _approval_view(
             "reason": record.comment,
         }
         ok = ok and audited[("approval.closed", payload_hash(closed))] > 0
+    if record.voided_at is not None:
+        # M39 D3: the payload `ApprovalService.void` records.
+        voided = {
+            "approval_id": record.approval_id,
+            "step_id": record.step_id,
+            "reason": record.void_reason,
+        }
+        ok = ok and audited[("approval.voided", payload_hash(voided))] > 0
     return TraceApprovalView(
         approval_id=record.approval_id,
         action_hash=record.action_hash,
@@ -278,6 +312,9 @@ def _approval_view(
         decision=record.decision,
         decided_by=record.decided_by,
         decided_at=record.decided_at,
+        request_seq=record.request_seq,
+        voided_at=record.voided_at,
+        void_reason=record.void_reason,
         audited=ok,
     )
 

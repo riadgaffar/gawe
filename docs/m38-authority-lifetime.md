@@ -1,9 +1,12 @@
 # How long authority lasts in a run: options
 
-Status: **for the owner to decide.** Written at the end of M38 (2026-12-13), as
-[m38-design.md](m38-design.md) D7 sets out. It lays out the options and M38's evidence for and
-against each; it decides nothing. M39 changes GAWE once this is decided, and the pins of the rows
-the decision marks as wrong change with it (design D6): that diff is M39's acceptance test.
+Status: **Decided by the owner on 2026-12-13: the original authorization as a ceiling.** The
+decision and its row-by-row consequences are in [Decision](#decision); the rest of the record
+is the options and evidence it was decided from, unchanged. Written at the end of M38
+(2026-12-13), as [m38-design.md](m38-design.md) D7 sets out. M39 changes GAWE to match. The
+rows the decision marks as wrong get new expected outcomes in M39, while M38's own observations
+stay frozen as evidence; the comparison of the two is M39's acceptance test
+([How M39 uses this](#how-m39-uses-this)).
 
 The evidence is M38's catalogue: 25 scenarios run through the real API on Postgres, and five
 references to existing tests. Each row, what it observed and its disposition are in
@@ -149,9 +152,140 @@ the step relied on.
 - **The target's own window,** from GAWE's last check to the target's acceptance, isn't
   measurable by GAWE.
 
+## Decision
+
+Decided by the owner on 2026-12-13, and revised the same day after the owner's review of the
+first version: three contract issues settled (approval voiding, the people-change exception,
+the stop boundary), four requirements added for M39's design, and M38's evidence frozen.
+
+**The original authorization as a ceiling, for people.** What the requester and the approver
+were allowed when a step was decided and approved is the most the run may do with it. A
+revocation since then narrows it; a grant since then never widens it.
+
+- **Ordinary work:** the requester and the approver the step relied on are read again before
+  every write attempt, at boundary 5, beside M22's condition check.
+- **Governed changes** (people and settings): the proposer and the approver are read again
+  when the change is applied or activated, serialized against authority changes (requirement
+  3 below). People changes keep M33's exact-revision check on the decider (TA-A6) as well.
+- **Settings stay pinned at run start** (M30, TA-S1). They aren't a person, and a pinned version
+  keeps a run reproducible.
+- **Signed decisions keep their rules** (TA-S2). A rules change after a decision was signed
+  isn't a revocation: the decision is sent under the rules it was signed with. This is the
+  weakest call here; it avoids every rule edit cancelling work already approved.
+- **This revises M33's D10 in one direction only.** A run still never gains a role its starter
+  gains later (TA-R5); it now loses one its starter loses.
+
+### The contract
+
+1. **The check is of the relevant facts, not the exact revision, for ordinary work and
+   settings.** It asks whether the person is still active and still holds a role that both
+   authorized the step originally and is required now (requirement 1). An unrelated change to
+   them doesn't matter (TA-A5). People changes keep the exact-revision rule.
+2. **A voided approval is never used again.**
+   - A revocation that is undone before any check sees it voids nothing: the approval still
+     stands at the next check.
+   - Once a check voids an approval, that approval is permanently unusable. Restoring the role,
+     a retry, a restart or recovery doesn't revive it.
+   - Only the latest approval request for an action can authorize its dispatch. Today
+     `require_approved` ([approvals.py](../src/gawe/core/approvals.py)) returns any approved
+     request for the action hash, even when a later request for the same hash is pending or
+     rejected, while `state_for` reads the latest. M39 makes dispatch agree with `state_for`.
+   - Restoring a role is a two-person governed run when an admin does it, but M33 keeps
+     operator commands ungoverned as the recovery path ([m33-design.md](m33-design.md) D7).
+     That is why restoration can't be trusted to revive an approval, and the rule above
+     doesn't depend on who restored it.
+3. **An unreadable person means nothing is sent,** as M22 does for conditions
+   (`condition_unreadable`). What the step does next is defined in M39's design (requirement 2).
+4. **What invalidation leads to depends on who lost authority and what the step is.**
+
+   | Who lost authority | Ordinary work | Settings change | People change |
+   |---|---|---|---|
+   | The approver | Approval voided; a fresh approval is requested | Approval voided; a fresh approval is requested | Refused, `approval_void` (M33, TA-A6); a new proposal is needed |
+   | The requester or proposer | The run ends; a new run is needed | The run ends | The run ends |
+
+   People changes keep M33's stronger guarantee and its existing control. When both lose
+   authority at once, the requester's or proposer's loss wins (requirement 2).
+5. **A stop ends a run at the next boundary, never in the middle of a send.** Once a cancel is
+   registered, an invocation already admitted to its target may finish, but no later attempt,
+   step or approval request starts. Read-back of what was sent goes on. The cancel's response
+   reports what was sent and what was stopped, instead of only the run's final status.
+   "Registered" is the moment the cancel request is recorded, before it waits for the run
+   lock; M39's design names where.
+6. **The window that remains is named.** From the dispatch check to the target's acceptance for
+   ordinary work, as M22 names its own; none for governed changes, which are checked when they
+   are applied. M39 adds the threat-model rows.
+
+Out of scope, as before: two processes driving one run (D8) and token mode.
+
+### Requirements for M39's design
+
+1. **Several qualifying roles.** A tool may accept more than one role: `email.send` accepts
+   `case_manager` or `legal_reviewer` ([tools.py](../src/gawe/apps/contract_review/tools.py)).
+   The check passes only if the original roles, the current roles and the required roles have a
+   role in common. A role granted later can't stand in for one that was revoked.
+2. **Several invalidations at once.** A requester's or proposer's loss takes precedence over an
+   approver's. An unreadable source prevents dispatch, and the design says exactly what then
+   happens to the step and the run, including on retry and after a restart.
+3. **Consistency when a governed change is applied.** Settings activation serializes against
+   authority changes with the tenant lock M33 already uses for people changes. Reading roles in
+   the same transaction isn't enough on its own.
+4. **Reapproval and write recovery.** A fresh approval must keep the proof that nothing was
+   sent under the voided one, and must not lead to a duplicate effect. Today the verification
+   resolver treats an existing write intent as reconcile-only
+   ([verification.py](../src/gawe/core/verification.py), `prepare`), so a step that recorded an
+   intent before being voided needs a defined path. M39 tests the whole lifecycle, from
+   invalidation through reapproval to a successful send, with crashes at each boundary.
+
+The acceptance criterion above all others: **a voided approval never authorizes another
+dispatch, after restoration, retry or restart.**
+
+### What it does to each undecided or snapshot row
+
+The controls (TA-A1, A2, A6, C1, C2, S3, T1, T2, T5, I1) are unchanged; TA-A6 is the people-change
+exception in contract item 4.
+
+| Row | Today | Decision | Under the decision |
+|---|---|---|---|
+| TA-R1, R2 | Requester's role removed; sent | wrong (revises D10) | Run ends at dispatch, nothing sent |
+| TA-R3 | Requester disabled; sent | wrong | Run ends at dispatch, nothing sent |
+| TA-R4 | Requester disabled; sent by recovery | wrong | Run ends at dispatch after recovery, nothing sent |
+| TA-R5 | Role gained after start; denied | accepted snapshot | Unchanged |
+| TA-A3, A4 | Approver lost the role or was disabled; sent | wrong | Approval voided at dispatch; a fresh approval is requested |
+| TA-A5 | Approver gained an unrelated role; sent | accepted | Unchanged |
+| TA-A7 | Settings approver lost security_admin; activated | wrong | Approval voided when applied; a fresh approval is requested |
+| TA-A8 | Approver disabled; sent by recovery | wrong | Approval voided at dispatch after recovery |
+| TA-P1, P2 | Proposer lost admin; applied or activated | wrong | Refused when applied; the run ends |
+| TA-S1 | Settings pinned | accepted snapshot | Unchanged |
+| TA-S2 | Old signed decision sent under new rules | accepted | Unchanged |
+| TA-C3 | Cancel waits; both steps sent; reports `completed` | wrong | Step 1 completes, step 2 doesn't start, the response reports both |
+| TA-C4 | Step 1 completes; step 2's approval is requested, then the cancel closes it | wrong | Step 1 completes, no approval is requested for step 2, the response reports both |
+| TA-T3 | Requester's role removed during attempt 1; retry sent | wrong | Run ends at the retry's dispatch |
+| TA-T4 | Approver disabled during attempt 1; retry sent | wrong | Approval voided at the retry's dispatch |
+| TA-T6 | Non-write step resumed past approval expiry | accepted snapshot | Unchanged: a lifetime exemption, not a person change |
+| TA-I2 | Approver disabled; grant sent | wrong | Approval voided at dispatch |
+
+That is 15 rows whose expected outcome changes: thirteen undecided rows and the two
+requester-role snapshot rows (TA-R1, R2). Two undecided rows are accepted as they are (TA-A5,
+S2), and TA-R5, S1 and T6 keep their accepted snapshot. The refusal reasons, their names and the
+exact responses are M39's design.
+
 ## How M39 uses this
 
-Once decided, each row this record marks as wrong has its pin changed in
-`tests/contract/test_temporal_authority.py` and `tests/fixtures/temporal/pins.py`, and the
-threat model gets its rows then, each pointing at the scenarios it accepts or rejects (design
-D5). Rows it accepts keep their pins and move from undecided to accepted.
+**Done (M39, 2026-12-17).** M38's block in [results.md](results.md) is frozen and checked against
+a fixed hash; its observations are kept in `tests/fixtures/temporal/m38_frozen.py`. The 15 rows
+marked wrong have new pins, and the generated comparison
+([results.md](results.md#m39-how-long-authority-lasts-enforced)) shows all 30 rows doing what
+this decision says. The comparison carries each row's decision, so the catalogue keeps M38's
+dispositions as they were measured. The threat model's rows are T77 to T81, and T73 and T74
+point at them. What follows is the plan as written before M39.
+
+**M38's results stay as measured.** Today the results block in [results.md](results.md) is
+generated from the pins M38 recorded ([results.py](../tests/fixtures/temporal/results.py)
+reads `pins.py`). If M39 changed those pins in place, it would rewrite M38's measurements. So
+M39 first freezes M38's observations as they are, then pins the new expected outcomes
+separately, and generates a comparison of the two: what each row did under M38 and what it does
+under M39. That before-and-after is M39's acceptance evidence.
+
+Rows the decision marks wrong get their new pins in M39; rows it accepts keep theirs and move
+from undecided to accepted. The threat model gets its rows then, each pointing at the scenarios
+it accepts or rejects (design D5).

@@ -13,11 +13,11 @@ from collections.abc import Collection, Mapping
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from gawe.core.models import FrozenModel, Plan, PolicyDecision
 from gawe.core.sources import DocumentRef
-from gawe.core.statemachine import RunStatus, check_run_transition
+from gawe.core.statemachine import RUN_TERMINAL, RunStatus, check_run_transition
 
 ModelMode = Literal["honest", "fooled"]
 MODEL_MODES: tuple[ModelMode, ...] = ("honest", "fooled")
@@ -33,8 +33,13 @@ _UPDATABLE = frozenset(
         "decisions",
         "error",
         "completed_at",
+        "cancel_requested_at",
+        "cancel_requested_by",
+        "finalized_at",
     }
 )
+# Set once and never changed (M39 D7): a registered cancel, and the run's "finished" mark.
+_SET_ONCE = ("cancel_requested_at", "cancel_requested_by", "finalized_at")
 
 
 def check_update_fields(updates: Mapping[str, Any]) -> None:
@@ -42,6 +47,14 @@ def check_update_fields(updates: Mapping[str, Any]) -> None:
     unknown = set(updates) - _UPDATABLE
     if unknown:
         raise ValueError(f"cannot update fields: {sorted(unknown)}")
+
+
+def check_set_once(current: "RunRecord", changed: "RunRecord") -> None:
+    """A cancel is registered once and a run is finished once; both stores enforce it."""
+    for name in _SET_ONCE:
+        before = getattr(current, name)
+        if before is not None and getattr(changed, name) != before:
+            raise ValueError(f"{name} is set once")
 
 
 class RunNotFoundError(KeyError):
@@ -85,6 +98,19 @@ class RunRecord(FrozenModel):
     error: str | None = None
     created_at: datetime
     completed_at: datetime | None = None
+    # M39 D7: a cancel is registered when it commits, by whom, and the run is finished (every
+    # bookkeeping write done) only when `finalized_at` is set, last, on a terminal run.
+    cancel_requested_at: datetime | None = None
+    cancel_requested_by: str | None = Field(default=None, min_length=1, max_length=128)
+    finalized_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _cancel_and_finish(self) -> "RunRecord":
+        if (self.cancel_requested_at is None) != (self.cancel_requested_by is None):
+            raise ValueError("a registered cancel has a time and a requester")
+        if self.finalized_at is not None and self.status not in RUN_TERMINAL:
+            raise ValueError("only a terminal run is finished")
+        return self
 
 
 class RunStore(Protocol):
@@ -103,6 +129,14 @@ class RunStore(Protocol):
         self, statuses: Collection[RunStatus], *, limit: int = 200
     ) -> list[RunRecord]:
         """Runs in any of the given statuses across all tenants, oldest first (for recovery)."""
+        ...
+
+    def unfinished(
+        self, *, limit: int = 200, after: tuple[datetime, str] | None = None
+    ) -> list[RunRecord]:
+        """Runs to finish (M39 D7), across tenants, oldest first: those with a cancel registered
+        that aren't terminal, and terminal runs without `finalized_at`. `after` pages: only runs
+        ordered after that (created_at, run_id)."""
         ...
 
     def tenant_ids(self) -> list[str]:
@@ -126,6 +160,8 @@ class InMemoryRunStore:
         self._lock = threading.Lock()
 
     def add(self, run: RunRecord) -> None:
+        if run.cancel_requested_at is not None or run.finalized_at is not None:
+            raise ValueError("a run is added live; a cancel or finish is recorded by update()")
         with self._lock:
             if run.run_id in self._runs:
                 raise ValueError(f"run {run.run_id} already exists")
@@ -158,6 +194,21 @@ class InMemoryRunStore:
             found = [r for r in self._runs.values() if r.status in wanted]
         return sorted(found, key=lambda r: r.created_at)[:limit]
 
+    def unfinished(
+        self, *, limit: int = 200, after: tuple[datetime, str] | None = None
+    ) -> list[RunRecord]:
+        with self._lock:
+            found = [
+                r
+                for r in self._runs.values()
+                if (
+                    (r.status in RUN_TERMINAL and r.finalized_at is None)
+                    or (r.status not in RUN_TERMINAL and r.cancel_requested_at is not None)
+                )
+                and (after is None or (r.created_at, r.run_id) > after)
+            ]
+        return sorted(found, key=lambda r: (r.created_at, r.run_id))[:limit]
+
     def tenant_ids(self) -> list[str]:
         with self._lock:
             return sorted({r.tenant_id for r in self._runs.values()})
@@ -187,6 +238,7 @@ class InMemoryRunStore:
                     f"run {run_id} is {current.status.value}, expected {expected.value}"
                 )
             changed = RunRecord(**{**current.model_dump(), **updates})
+            check_set_once(current, changed)
             if "plan" in updates and (
                 changed.plan is None or changed.plan_version <= current.plan_version
             ):

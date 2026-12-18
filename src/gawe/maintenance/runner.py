@@ -33,7 +33,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol, runtime_checkable
 from uuid import uuid4
 
-from gawe.core.maintenance import JobConflictError, MaintenanceJob, MaintenanceStore
+from gawe.core.maintenance import RUN_KINDS, JobConflictError, MaintenanceJob, MaintenanceStore
 from gawe.core.telemetry import NoopTelemetry, Telemetry
 
 log = logging.getLogger("gawe.maintenance")
@@ -51,10 +51,13 @@ OUTCOMES = (
     "still_waiting",  # no usable read yet; due again before its deadline
     "continued",  # an earlier result's step/run continuation was acknowledged
     "pending_continuation",  # a result exists but its run could not be settled yet
+    "readmitted",  # a write intent proven unsent was handed back to its run's driver (M39)
     "skipped",  # nothing this handler may do (no planning, identity mismatch)
     "revoked",  # resolved this tick: an expired grant reads back as revoked
     "not_granted",  # resolved this tick: the grant was never accepted, nothing to revoke
     "reviewed",  # a tenant's daily review ran and recorded its items
+    "finished",  # resolved this tick: the run was finished, bookkeeping and all (M39)
+    "submitted",  # the unfinished run was handed to its driver; looked at again next interval
 )
 
 
@@ -283,7 +286,9 @@ class MaintenanceRunner:
                 and (ours or current.result is not None)
             ):
                 later = now + self._retry_after
-                if current.result is None:
+                if current.result is None and current.kind not in RUN_KINDS:
+                    # A run kind has no read to expire: its deadline only marks it overdue, so
+                    # it always moves a full interval and can't take every tick from newer work.
                     later = min(later, current.deadline)
                 updates["due_at"] = max(current.due_at, later)
             if not updates:
